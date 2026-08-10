@@ -185,6 +185,20 @@ a:hover { color: #ffffff; }
 }
 .search-hint .quota { color: var(--active); }
 
+/* Field-level validation error — the first one this lab has had. Sits under
+   the search row, above the hint line, so it never shifts the layout of the
+   results below it. */
+.field-error {
+  margin: 0.7rem 0.2rem 0;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: #fecaca;
+}
+#input.is-invalid {
+  border-color: #f87171;
+  box-shadow: 0 0 0 4px rgba(248, 113, 113, 0.16);
+}
+
 /* ── stage / stepper ─────────────────────────────────────────────────── */
 .stage { max-width: 980px; margin: 3rem auto 0; padding: 0 2rem; scroll-margin-top: 6.5rem; }
 

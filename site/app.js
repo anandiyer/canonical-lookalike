@@ -109,9 +109,21 @@ function withRef(href) {
   return s + (s.includes("?") ? "&" : "?") + "ref=canonicalcc";
 }
 
+/* Last line of defence before a model-supplied string becomes a clickable
+   link. The Worker already drops anything that isn't http(s) and wasn't in the
+   retrieved corpus, but rendering is where a bad URL actually causes harm, so
+   the check is repeated here rather than assumed. esc() stops attribute
+   breakout; it does NOT stop `javascript:` from running on click. */
+function safeHref(href) {
+  const s = String(href || "").trim();
+  return /^https?:\/\//i.test(s) ? s : null;
+}
+
 // LinkedIn / X / source link buttons for any profile object.
 function linkBtn(href, kind, label) {
-  return `<a class="link-btn" href="${esc(withRef(href))}" target="_blank" rel="noopener">${ICONS[kind]}<span>${label}</span></a>`;
+  const safe = safeHref(href);
+  if (!safe) return "";
+  return `<a class="link-btn" href="${esc(withRef(safe))}" target="_blank" rel="noopener">${ICONS[kind]}<span>${label}</span></a>`;
 }
 function renderLinks(container, obj) {
   const parts = [];
@@ -373,8 +385,61 @@ function hideAnchorWarning() {
   $("anchor-warning").classList.add("is-hidden");
 }
 
+/* Client-side mirror of worker/src/safety.js validateInput().
+   Deliberately a SUBSET: this exists to give an instant, specific error
+   instead of a wasted round-trip, and it is never the security boundary —
+   the Worker re-runs every one of these rules and more. Anything this misses
+   is caught there; anything this rejects would have been rejected there. */
+function validateEntry(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return { ok: false, reason: "Paste a LinkedIn URL, a company website, or an @handle." };
+  if (s.length > 2048) return { ok: false, reason: "That's too long to be a profile or company URL." };
+  if (/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]/.test(s)) {
+    return { ok: false, reason: "That contains invisible characters — paste the plain URL." };
+  }
+  if (/^@\w{1,15}$/.test(s)) return { ok: true };
+
+  const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(s) ? s : "https://" + s;
+  let u;
+  try { u = new URL(withScheme); } catch { return { ok: false, reason: "That isn't a valid URL or @handle." }; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    return { ok: false, reason: "Only http and https links are accepted." };
+  }
+  if (u.username || u.password) return { ok: false, reason: "URLs with embedded credentials aren't accepted." };
+  if (!u.hostname.includes(".")) return { ok: false, reason: "That isn't a valid public domain." };
+  return { ok: true };
+}
+
+function showFieldError(reason) {
+  const box = $("input");
+  box.classList.add("is-invalid");
+  box.setAttribute("aria-invalid", "true");
+  const msg = $("input-error");
+  msg.textContent = reason;
+  msg.classList.remove("is-hidden");
+}
+
+function clearFieldError() {
+  const box = $("input");
+  box.classList.remove("is-invalid");
+  box.removeAttribute("aria-invalid");
+  $("input-error").classList.add("is-hidden");
+}
+
 async function run(input, hints) {
   if (running || !input.trim()) return;
+
+  // Validate before spending a lookup or a round-trip. Refines reuse the
+  // already-accepted input, so they skip straight through.
+  if (!hints) {
+    const check = validateEntry(input);
+    if (!check.ok) {
+      showFieldError(check.reason);
+      $("input").focus();
+      return;
+    }
+    clearFieldError();
+  }
   // If a refine fires mid-stream, cancel the in-flight reader cleanly.
   if (inflight) inflight.abort();
   running = true;
@@ -426,6 +491,21 @@ async function run(input, hints) {
             : "You've used your lookups for today"
         }${body.resetHint ? " — " + esc(body.resetHint) : ""}. This keeps the lab free for everyone. Come back tomorrow.`
       );
+      return;
+    }
+    // The Worker re-validates everything the client checked, and rejects more
+    // besides (private hosts, reserved paths, injection patterns). Surface its
+    // reason on the field rather than as a generic failure — a caller who
+    // bypassed the client validator should still get a precise answer.
+    if (res.status === 400) {
+      const body = await res.json().catch(() => ({}));
+      $("stage").classList.add("is-hidden");
+      if (body.reason) {
+        showFieldError(body.reason);
+        $("input").focus();
+      } else {
+        showNotice(`<b>Couldn't start:</b> ${esc(body.error || "that input wasn't accepted")}.`, true);
+      }
       return;
     }
     if (!res.ok || !res.body) throw new Error(`Server returned ${res.status}`);
@@ -530,4 +610,5 @@ $("wrong-person").addEventListener("click", () => openRefineModal({ auto: false 
 $("anchor-warning-refine").addEventListener("click", () => openRefineModal({ auto: false }));
 
 $("go").addEventListener("click", () => run($("input").value));
+$("input").addEventListener("input", clearFieldError);
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter") run($("input").value); });
