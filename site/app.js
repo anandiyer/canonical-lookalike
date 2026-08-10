@@ -19,6 +19,7 @@ const STEPS = [
   ["queries", "Generating queries"],
   ["retrieve", "Searching the web"],
   ["score", "Scoring candidates"],
+  ["papers", "Finding research"],
 ];
 
 const ICONS = {
@@ -342,7 +343,14 @@ function handleEvent(ev) {
     case "stage": setStep(ev.step, ev.state || "active"); break;
     case "status": $("status").textContent = ev.text || ""; break;
     case "profile": renderProfile(ev.profile); break;
+    case "classified":
+      renderEntityNote(ev);
+      break;
+    case "papers":
+      renderPapers(ev);
+      break;
     case "results":
+      setResultsTitle(ev.title);
       renderMatches(ev.matches || []);
       // After the first successful result-set lands, prompt the user to share.
       // The widget guards on sessionStorage so it only fires once per session.
@@ -426,6 +434,68 @@ function clearFieldError() {
   $("input-error").classList.add("is-hidden");
 }
 
+/* What the classifier decided. Shown only when it wasn't already obvious from
+   the URL, so a LinkedIn lookup doesn't get a redundant line, but an X handle
+   read as a company does. A wrong call should be visible, not silent — the
+   same principle as the anchor warning. */
+function renderEntityNote(ev) {
+  const note = $("entity-note");
+  if (ev.confidence >= 1) { note.classList.add("is-hidden"); return; }
+  const label = ev.entity === "company" ? "a company" : "a person";
+  note.innerHTML = ev.uncertain
+    ? `Read as <b>${label}</b>, though we weren't certain. ${esc(ev.why || "")}`
+    : `Read as <b>${label}</b>. ${esc(ev.why || "")}`;
+  note.classList.remove("is-hidden");
+}
+
+function setResultsTitle(title) {
+  if (title) $("results-title").textContent = title;
+}
+
+/* arXiv papers.
+
+   The empty state is a real state, not a hidden block. arXiv is rich for an AI
+   infrastructure company and genuinely empty for a payments company; saying so
+   is more useful than omitting the section silently or padding it with
+   loosely-related work that implies a research connection there isn't. */
+function renderPapers(ev) {
+  const wrap = $("papers-wrap");
+  const list = $("papers");
+  const sub = $("papers-sub");
+  list.innerHTML = "";
+
+  if (!ev.papers || !ev.papers.length) {
+    sub.textContent = ev.reason
+      ? `No related research found — ${ev.reason}.`
+      : "No related research found.";
+    wrap.classList.remove("is-hidden");
+    return;
+  }
+
+  sub.textContent = ev.topics && ev.topics.length
+    ? `Papers on ${ev.topics.join(", ")} — who else is working on this.`
+    : "Who else is working on this.";
+
+  for (const p of ev.papers) {
+    const href = safeHref(p.url);
+    const shown = (p.authors || []).slice(0, 3).join(", ");
+    const more = p.authorCount > 3 ? ` +${p.authorCount - 3}` : "";
+    const card = document.createElement("div");
+    card.className = "card paper";
+    card.innerHTML =
+      `<div class="paper-meta">` +
+        (p.category ? `<span class="paper-cat">${esc(p.category)}</span>` : "") +
+        (p.year ? `<span>${esc(p.year)}</span>` : "") +
+      `</div>` +
+      `<h3 class="paper-title">${esc(p.title)}</h3>` +
+      (shown ? `<p class="paper-authors">${esc(shown + more)}</p>` : "") +
+      (p.summary ? `<p class="paper-summary">${esc(p.summary)}</p>` : "") +
+      (href ? `<div class="links">${linkBtn(href, "link", "Read on arXiv")}</div>` : "");
+    list.appendChild(card);
+  }
+  wrap.classList.remove("is-hidden");
+}
+
 async function run(input, hints) {
   if (running || !input.trim()) return;
 
@@ -464,6 +534,8 @@ async function run(input, hints) {
   hideAnchorWarning();
   $("source").classList.add("is-hidden");
   $("results-wrap").classList.add("is-hidden");
+  $("papers-wrap").classList.add("is-hidden");
+  $("entity-note").classList.add("is-hidden");
   $("stage").classList.remove("is-hidden");
   $("spinner").style.display = "";
   buildStepper();

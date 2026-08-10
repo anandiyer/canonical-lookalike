@@ -145,9 +145,20 @@
         </div>
       </div>
 
+      <!-- What the classifier decided, stated plainly. A wrong call should be
+           visible rather than silent — the same principle as the anchor
+           warning above. -->
+      <p class="entity-note is-hidden" id="entity-note"></p>
+
       <div class="is-hidden" id="results-wrap">
-        <h2 class="results-title">Closest career-DNA matches</h2>
+        <h2 class="results-title" id="results-title">Closest career-DNA matches</h2>
         <div class="results" id="results"></div>
+      </div>
+
+      <div class="is-hidden" id="papers-wrap">
+        <h2 class="results-title">Related research on arXiv</h2>
+        <p class="papers-sub" id="papers-sub"></p>
+        <div class="papers" id="papers"></div>
       </div>
     </section>
 
