@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeFeed, classifySource, monthKey, windowStart, buildFeed } from "../src/feed.js";
+import { mergeFeed, classifySource, monthKey, windowStart, buildFeed, entityTokens, isAboutEntity, contextTokens } from "../src/feed.js";
 
 /* ── the date rule ───────────────────────────────────────────────────────── */
 
@@ -170,7 +170,7 @@ test("a model-supplied date is never trusted; Exa resolves it instead", async ()
         choices: [{ message: { annotations: [
           // The model volunteers a date in the title. It must not become the
           // item's date — only Exa's metadata may.
-          { type: "url_citation", url_citation: { url: "https://news.example/story", title: "Big news (published 2020-01-01)" } },
+          { type: "url_citation", url_citation: { url: "https://news.example/story", title: "Stripe ships something (published 2020-01-01)" } },
         ] } }],
       }), { status: 200 });
     }
@@ -219,9 +219,13 @@ test("Gemini contributes domains, which Exa turns into dated items", async () =>
 });
 
 test("matches get a pass too, and items are attributed to who they're about", async () => {
-  const { calls, restore } = stub((url) => {
+  const { calls, restore } = stub((url, init) => {
     if (!url.includes("api.exa.ai/search")) return new Response(JSON.stringify({ results: [] }), { status: 200 });
-    return new Response(JSON.stringify({ results: [{ title: "t", url: `https://a.com/${Math.random()}`, publishedDate: "2026-07-01" }] }), { status: 200 });
+    const body = JSON.parse(init.body);
+    // Echo the searched name into the title so the relevance gate is satisfied,
+    // as a real result about that entity would be.
+    const name = String(body.query || "").replace(/latest news about /i, "");
+    return new Response(JSON.stringify({ results: [{ title: `${name} in the news`, url: `https://a.com/${name}`, publishedDate: "2026-07-01" }] }), { status: 200 });
   });
   try {
     const r = await buildFeed(ENV, [{ name: "Stripe" }, { name: "Adyen" }, { name: "Checkout" }]);
@@ -232,4 +236,85 @@ test("matches get a pass too, and items are attributed to who they're about", as
   } finally {
     restore();
   }
+});
+
+/* ── the relevance gate ──────────────────────────────────────────────────── */
+
+test("entity tokens cover the name, its bare domain and corporate suffixes", () => {
+  assert.deepEqual(entityTokens("Weaviate"), ["weaviate"]);
+  assert.ok(entityTokens("weaviate.io").includes("weaviate"));
+  assert.ok(entityTokens("Stripe, Inc.").includes("stripe"));
+  assert.deepEqual(entityTokens(""), []);
+  // Too-short tokens are dropped — a two-letter match would hit everything.
+  assert.deepEqual(entityTokens("X"), []);
+});
+
+test("sector noise that never mentions the entity is dropped", () => {
+  // The exact failure this gate exists for: retrieved as "latest Weaviate news",
+  // genuinely recent, on-topic for the sector, and nothing to do with Weaviate.
+  const noise = {
+    title: "Pakistani startup World Context supplies robot training data to US AI firms",
+    snippet: "A startup supplying robot training data...",
+    url: "https://nukta.com/pakistani-startup-world-context-us",
+  };
+  assert.equal(isAboutEntity(noise, entityTokens("Weaviate")), false);
+});
+
+test("an item is kept when it names the entity, or comes from its own domain", () => {
+  const tokens = entityTokens("weaviate.io");
+  assert.ok(isAboutEntity({ title: "Weaviate raises a Series B", snippet: "", url: "https://tc.example/x" }, tokens));
+  assert.ok(isAboutEntity({ title: "", snippet: "the team at Weaviate said", url: "https://tc.example/x" }, tokens));
+  // A company's own blog post is about the company whether or not it repeats
+  // its own name.
+  assert.ok(isAboutEntity({ title: "Introducing named vectors", snippet: "", url: "https://weaviate.io/blog/x" }, tokens));
+  // No tokens (unknown entity) → gate is open rather than blocking everything.
+  assert.ok(isAboutEntity({ title: "anything", url: "https://x.example" }, []));
+});
+
+test("the gate is applied to the live Exa channel, not just available", async () => {
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url) =>
+    url.includes("api.exa.ai/search")
+      ? new Response(JSON.stringify({ results: [
+          { title: "Weaviate ships named vectors", url: "https://a.com/good", publishedDate: "2026-07-01" },
+          { title: "Unrelated sector roundup", url: "https://b.com/noise", publishedDate: "2026-07-02" },
+        ] }), { status: 200 })
+      : new Response(JSON.stringify({ results: [] }), { status: 200 });
+  try {
+    const r = await buildFeed({ EXA_API_KEY: "k" }, [{ name: "Weaviate" }]);
+    assert.ok(r.items.some((i) => i.url.includes("good")));
+    assert.ok(!r.items.some((i) => i.url.includes("noise")), "sector noise reached the feed");
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("a generic match name needs context, not just a name match", () => {
+  const tokens = entityTokens("Lantern");
+  const context = contextTokens(tokens, "vector database", "Lantern");
+
+  // The exact false positives seen live: both name "Lantern", neither is the
+  // vector-database company.
+  const pharma = { title: "Lantern Pharma (LTRN) to Announce Earnings on Wednesday", snippet: "", url: "https://defenseworld.net/x" };
+  const tvShow = { title: "'Lanterns' Trailer Reveals Sinestro and Its Manhunter Threat", snippet: "", url: "https://hollywoodreporter.com/x" };
+  assert.equal(isAboutEntity(pharma, tokens, context), false);
+  assert.equal(isAboutEntity(tvShow, tokens, context), false);
+
+  // The real thing still gets through.
+  const real = { title: "Lantern ships pgvector-compatible indexes", snippet: "the vector database for Postgres", url: "https://tc.example/x" };
+  assert.ok(isAboutEntity(real, tokens, context));
+
+  // Its own domain always counts, with or without context.
+  assert.ok(isAboutEntity({ title: "Changelog", url: "https://lantern.dev/changelog" }, [...tokens, "lantern.dev"], context));
+
+  // Without context we fall back to the name alone — correct for the searched
+  // entity, where the user told us who they meant.
+  assert.ok(isAboutEntity(pharma, tokens, []));
+});
+
+test("context tokens describe what an entity does and exclude filler", () => {
+  const c = contextTokens(["weaviate"], "open-source vector database", "Weaviate Inc");
+  assert.ok(c.includes("vector"));
+  assert.ok(c.includes("database"));
+  for (const junk of ["the", "and", "inc", "company"]) assert.ok(!c.includes(junk), `stop-word leaked: ${junk}`);
 });

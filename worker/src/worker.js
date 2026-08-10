@@ -427,7 +427,8 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
   try {
     const feedEntities = [
       { name: profile.name || primary.anchor },
-      ...matches.map((m) => ({ name: m.name })).filter((e) => e.name),
+      // role/company/url let the feed disambiguate a generic match name.
+      ...matches.map((m) => ({ name: m.name, role: m.role, company: m.company, url: m.url })).filter((e) => e.name),
     ];
     const feed = await buildFeed(env, feedEntities, { notify });
     lastFeed = feed;

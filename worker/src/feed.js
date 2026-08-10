@@ -89,6 +89,77 @@ const normalize = (url) => {
   }
 };
 
+/* Tokens that identify an entity in text: its name, and its bare domain if the
+   name looks like one ("weaviate.io" → also "weaviate"). */
+export function entityTokens(name) {
+  const raw = String(name || "").trim().toLowerCase();
+  if (!raw) return [];
+  const tokens = new Set([raw]);
+  const bare = raw.replace(/^www\./, "").replace(/\.(com|io|ai|co|dev|org|net|app|so|vc)$/g, "");
+  if (bare && bare !== raw) tokens.add(bare);
+  // Drop corporate suffixes so "Stripe, Inc." matches "Stripe".
+  const stripped = raw.replace(/[,.]?\s*(inc|llc|ltd|limited|corp|corporation|gmbh|sa|plc)\.?$/i, "").trim();
+  if (stripped && stripped !== raw) tokens.add(stripped);
+  return [...tokens].filter((t) => t.length >= 3);
+}
+
+/**
+ * Is this item actually about the entity it was retrieved for?
+ *
+ * THE RELEVANCE GATE. Exa's neural search on "latest news about X" drifts:
+ * asked for recent Weaviate news it returned "Pakistani startup supplies robot
+ * training data to US AI firms" — recent, on-topic for the sector, and nothing
+ * to do with the company. A feed that quietly mixes in sector news is worse
+ * than a short one, because the user reads every row as being about the subject.
+ *
+ * So an item must name the entity somewhere we can check: title, snippet, or
+ * its own URL. Anything from the entity's own domain counts automatically —
+ * a company's own blog post is about the company whether or not it repeats its
+ * name. Everything else is dropped rather than shown as if verified.
+ */
+export function isAboutEntity(item, tokens, context) {
+  if (!tokens?.length) return true;
+  const haystack = `${item.title || ""} ${item.snippet || ""}`.toLowerCase();
+  let host = "";
+  try {
+    host = new URL(item.url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch { /* an unparseable URL contributes no host */ }
+
+  const onOwnDomain = tokens.some((t) => host.includes(t.replace(/\s+/g, "")));
+  // A company's own site, blog, GitHub org or changelog is about that company
+  // whether or not the page repeats its name.
+  if (onOwnDomain) return true;
+
+  const named = tokens.some((t) => haystack.includes(t));
+  if (!named) return false;
+
+  /* SECOND GATE, for names that are also ordinary words.
+   *
+   * Naming the entity is not enough when the name is generic. Searching a match
+   * called "Lantern" returned "Lantern Pharma to Announce Earnings" and a
+   * "'Lanterns' Trailer Reveals Sinestro" — both name it, neither is it. So when
+   * a caller supplies context (what the entity actually does), at least one of
+   * those words must appear too. Without context we fall back to the name alone,
+   * which is the right default for the searched entity: the user told us who
+   * they meant, and we have their profile to disambiguate elsewhere. */
+  if (!context?.length) return true;
+  return context.some((c) => haystack.includes(c));
+}
+
+/* Words that say what an entity does, used to disambiguate a generic name.
+   Stop-words are stripped so "the" and "for" can't satisfy the gate. */
+const STOP = new Set(["the", "and", "for", "with", "that", "from", "into", "your", "our", "inc", "llc", "ltd", "company", "startup", "platform", "solutions", "technologies"]);
+export function contextTokens(exclude, ...texts) {
+  // The name itself MUST be excluded. A match's `company` is very often just its
+  // name again, and letting that through made the gate self-satisfying: "Lantern
+  // Pharma" passed because "lantern" counted as its own disambiguator.
+  const banned = new Set((exclude || []).flatMap((t) => t.split(/[^a-z0-9]+/i)).map((t) => t.toLowerCase()));
+  return [...new Set(
+    texts.join(" ").toLowerCase().split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 4 && !STOP.has(w) && !banned.has(w))
+  )].slice(0, 8);
+}
+
 /**
  * Merge every channel's results into one timeline.
  *
@@ -140,7 +211,7 @@ const shape = (r, about) => ({
   about,
 });
 
-async function exaPass(env, { query, about, since, includeDomains, category }) {
+async function exaPass(env, { query, about, since, includeDomains, category, tokens, context }) {
   const res = await fetch(EXA_SEARCH_URL, {
     method: "POST",
     headers: { "x-api-key": env.EXA_API_KEY, "content-type": "application/json" },
@@ -156,7 +227,11 @@ async function exaPass(env, { query, about, since, includeDomains, category }) {
   });
   if (!res.ok) return [];
   const data = await res.json().catch(() => ({}));
-  return (data.results || []).map((r) => shape(r, about));
+  return (data.results || [])
+    .map((r) => shape(r, about))
+    // A "latest news about X" search that returns something never mentioning X
+    // is sector noise, not activity. Drop it.
+    .filter((i) => isAboutEntity(i, tokens, context));
 }
 
 /**
@@ -193,6 +268,7 @@ async function openrouterDiscover(env, { name, about }) {
   if (!res.ok) return [];
   const data = await res.json().catch(() => ({}));
   const annotations = data.choices?.[0]?.message?.annotations || [];
+  const tokens = entityTokens(name);
   return annotations
     .filter((a) => a?.type === "url_citation" && a.url_citation?.url)
     .map((a) => ({
@@ -202,7 +278,8 @@ async function openrouterDiscover(env, { name, about }) {
       author: "",
       snippet: String(a.url_citation.content || "").replace(/\s+/g, " ").trim().slice(0, 220),
       about,
-    }));
+    }))
+    .filter((i) => isAboutEntity(i, tokens));
 }
 
 /**
@@ -280,6 +357,7 @@ export async function buildFeed(env, entities, { now = new Date().toISOString(),
 
   const since = windowStart(now);
   const source = entities[0];
+  const sourceTokens = entityTokens(source.name);
   const matches = entities.slice(1, 5);
   const settled = (p) => p.then((v) => v).catch(() => []);
 
@@ -287,21 +365,30 @@ export async function buildFeed(env, entities, { now = new Date().toISOString(),
 
   // Source entity: broad news + a social/code sweep + model-discovered URLs.
   const sourceWork = [
-    settled(exaPass(env, { query: `latest news and announcements about ${source.name}`, about: source.name, since, category: "news" })),
-    settled(exaPass(env, { query: `${source.name} posts updates announcements`, about: source.name, since, includeDomains: SOCIAL_DOMAINS })),
+    settled(exaPass(env, { query: `latest news and announcements about ${source.name}`, about: source.name, since, category: "news", tokens: sourceTokens })),
+    settled(exaPass(env, { query: `${source.name} posts updates announcements`, about: source.name, since, includeDomains: SOCIAL_DOMAINS, tokens: sourceTokens })),
     settled(openrouterDiscover(env, { name: source.name, about: source.name })),
   ];
 
   // Matches get one cheap pass each — breadth without multiplying cost by five.
-  const matchWork = matches.map((m) =>
-    settled(exaPass(env, { query: `latest news about ${m.name}`, about: m.name, since, category: "news" }))
-  );
+  // Matches get name + context, because a match's name is whatever the scorer
+  // called it — often a single ordinary word with no profile behind it.
+  const matchWork = matches.map((m) => {
+    const tokens = entityTokens(m.name);
+    const context = contextTokens(tokens, m.role || "", m.company || "");
+    if (m.url) { try { tokens.push(new URL(m.url).hostname.toLowerCase().replace(/^www\./, "")); } catch {} }
+    const qualifier = (m.role || "").split(/[^a-z0-9]+/i).slice(0, 4).join(" ");
+    return settled(exaPass(env, {
+      query: `latest news about ${m.name}${qualifier ? ` (${qualifier})` : ""}`,
+      about: m.name, since, category: "news", tokens, context,
+    }));
+  });
 
   const domains = await settled(geminiDiscoverDomains(env, { name: source.name }));
   // Gemini's contribution: the domains currently publishing about this entity,
   // turned into dated items by Exa.
   const geminiWork = domains.length
-    ? [settled(exaPass(env, { query: source.name, about: source.name, since, includeDomains: domains }))]
+    ? [settled(exaPass(env, { query: source.name, about: source.name, since, includeDomains: domains, tokens: sourceTokens }))]
     : [];
 
   const batches = await Promise.all([...sourceWork, ...matchWork, ...geminiWork]);
