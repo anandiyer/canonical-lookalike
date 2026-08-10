@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  slugify, resolveSlug, indexDecision, renderEntityPage, renderSitemap, handleSiteRequest, pathFor,
+  slugify, resolveSlug, indexDecision, renderEntityPage, renderSitemap, handleSiteRequest, pathFor, extractShell,
 } from "../src/pages.js";
 import worker from "../src/worker.js";
 
@@ -170,14 +170,93 @@ test("an entity page is served from KV", async () => {
   assert.match(await res.text(), /Jane Roe/);
 });
 
-test("GUARANTEE: serving a page makes zero outbound requests", async () => {
-  // Crawlers hit these thousands of times. A page view must never cost money.
+/* A realistic lab page, for the shell extractor. */
+const LAB_HTML = `<!doctype html><html><head>
+<link rel="preconnect" href="https://fonts.example">
+<link rel="stylesheet" href="/css/style.css?v=1">
+<link rel="stylesheet" href="/labs/lookalike/style.css?v=2">
+<link rel="icon" href="/favicon.ico">
+<link rel="canonical" href="https://www.canonical.cc/labs/lookalike/">
+</head><body>
+<header id="header" class="fixed"><nav><a href="/labs/">LABS</a></nav></header>
+<section class="search"><input id="input"></section>
+<footer class="footer"><p>&copy; 2025 Canonical.</p></footer>
+<script>document.getElementById("navToggle");</script>
+</body></html>`;
+
+const withShell = () => memoryKV({
+  "slug:person:jane-roe": "abc123",
+  "page:abc123": JSON.stringify(PAGE),
+  "shell:v1": JSON.stringify({ fetchedAt: new Date().toISOString(), shell: extractShell(LAB_HTML) }),
+});
+
+test("the shell extractor takes chrome from a rendered lab page", () => {
+  const sh = extractShell(LAB_HTML);
+  assert.match(sh.header, /id="header"/);
+  assert.match(sh.footer, /class="footer"/);
+  assert.match(sh.navScript, /navToggle/);
+  // Stylesheets, fonts and the favicon come across; the canonical link does not,
+  // because an entity page must declare its own.
+  assert.match(sh.links, /css\/style\.css/);
+  assert.match(sh.links, /lookalike\/style\.css/);
+  assert.match(sh.links, /preconnect/);
+  assert.ok(!sh.links.includes('rel="canonical"'), "the lab's canonical must not be inherited");
+  // The lab's own interactive markup must NOT come along.
+  assert.ok(!sh.header.includes('id="input"'));
+});
+
+test("an entity page carries the lab's real chrome", async () => {
+  const res = await get("/labs/lookalike/people/jane-roe", { PAGES: withShell() });
+  const html = await res.text();
+  assert.match(html, /<header id="header"/, "the shared site header is missing");
+  assert.match(html, /<footer class="footer"/, "the shared footer is missing");
+  assert.match(html, /lookalike\/style\.css/, "the lab stylesheet is missing");
+  assert.match(html, /navToggle/, "the mobile nav would be inert");
+  // And it declares its OWN canonical, not the lab's.
+  assert.match(html, /<link rel="canonical" href="[^"]*people\/jane-roe">/);
+  // Lab class names, so no new CSS is needed for these pages to match.
+  for (const cls of ["hero", "stage", "card source-card", "results", "chips", "results-title"]) {
+    assert.ok(html.includes(cls), `missing lab class: ${cls}`);
+  }
+});
+
+test("GUARANTEE: a page render costs at most one origin fetch per hour", async () => {
+  // Crawlers hit these thousands of times. With the shell warm the render is a
+  // pure KV read; cold, it fetches the lab page ONCE and caches it.
   const real = globalThis.fetch;
   const calls = [];
-  globalThis.fetch = async (u) => { calls.push(String(u)); return new Response("{}"); };
+  globalThis.fetch = async (u) => { calls.push(String(u)); return new Response(LAB_HTML, { status: 200 }); };
   try {
-    await get("/labs/lookalike/people/jane-roe", { PAGES: seeded() });
-    assert.deepEqual(calls, [], `a page render made ${calls.length} outbound call(s)`);
+    // Warm: nothing outbound at all.
+    await get("/labs/lookalike/people/jane-roe", { PAGES: withShell() });
+    assert.deepEqual(calls, [], `a warm render made ${calls.length} outbound call(s)`);
+
+    // Cold: exactly one, to the lab page, and stored for next time.
+    const cold = memoryKV({ "slug:person:jane-roe": "abc123", "page:abc123": JSON.stringify(PAGE) });
+    await get("/labs/lookalike/people/jane-roe", { PAGES: cold });
+    assert.equal(calls.length, 1, `a cold render made ${calls.length} calls`);
+    assert.match(calls[0], /labs\/lookalike\/$/);
+    assert.ok(await cold.get("shell:v1"), "the shell was not cached for the next request");
+
+    calls.length = 0;
+    await get("/labs/lookalike/people/jane-roe", { PAGES: cold });
+    assert.deepEqual(calls, [], "the second render should reuse the cached shell");
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("a failed shell fetch renders the report anyway", async () => {
+  // The report is the point; the chrome is dressing. A dead origin must not
+  // turn an entity page into a 500.
+  const real = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error("origin down"); };
+  try {
+    const res = await get("/labs/lookalike/people/jane-roe", {
+      PAGES: memoryKV({ "slug:person:jane-roe": "abc123", "page:abc123": JSON.stringify(PAGE) }),
+    });
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /Jane Roe/);
   } finally {
     globalThis.fetch = real;
   }
@@ -274,4 +353,33 @@ test("removing an unknown slug does not confirm whether it existed", async () =>
   );
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
+});
+
+test("relative lab assets are absolutized, or the page loses its styling", () => {
+  /* The lab declares its own stylesheet relatively — href="style.css?v=…" —
+     which resolves to /labs/lookalike/style.css there but to
+     /labs/lookalike/companies/style.css on an entity page. That 404s, and the
+     page renders with the site chrome and none of the lab's own styling. */
+  const sh = extractShell(`<html><head>
+    <link rel="stylesheet" href="style.css?v=9">
+    <link rel="stylesheet" href="/css/style.css">
+  </head><body><header id="header">h</header><footer class="footer">f</footer></body></html>`);
+  assert.match(sh.links, /https:\/\/www\.canonical\.cc\/labs\/lookalike\/style\.css\?v=9/);
+  // Root-relative and absolute URLs are left alone.
+  assert.match(sh.links, /href="\/css\/style\.css"/);
+});
+
+test("Rocket Loader's script type is stripped, or the nav never runs", () => {
+  // Cloudflare rewrites <script> to type="<token>-text/javascript" to defer it.
+  // Copied onto a Worker-rendered page it would simply never execute.
+  const sh = extractShell(`<html><head></head><body><header id="header">h</header>
+    <script type="abc1234567890123-text/javascript">var t=document.getElementById("navToggle");</script>
+    </body></html>`);
+  assert.ok(!/-text\/javascript/.test(sh.navScript), "the deferred type survived");
+  assert.match(sh.navScript, /navToggle/);
+});
+
+test("a lab page with no recoverable nav script still gets a working menu", () => {
+  const sh = extractShell(`<html><head></head><body><header id="header">h</header></body></html>`);
+  assert.match(sh.navScript, /navToggle/, "the hamburger would be inert");
 });

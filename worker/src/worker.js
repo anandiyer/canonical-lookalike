@@ -94,7 +94,7 @@ export default {
     if (new URL(request.url).hostname.endsWith("canonical.cc") &&
         !new URL(request.url).hostname.startsWith("labs-api")) {
       try {
-        const served = await handleSiteRequest(request, env);
+        const served = await handleSiteRequest(request, env, ctx);
         if (served) return served;
       } catch (err) {
         console.error("site route failed, passing through:", String(err?.message || err));

@@ -32,6 +32,108 @@ const KIND_BY_PATH = { people: "person", companies: "company" };
 const BASE = "/labs/lookalike";
 const SITE = "https://www.canonical.cc";
 
+/* ── the site shell ─────────────────────────────────────────────────────────
+   Entity pages must be visually indistinguishable from the lab itself.
+
+   The obvious approach — inline a copy of the header and footer — recreates the
+   drift problem the shared {% include %} exists to prevent: the chrome changes
+   on canonical.cc and this one lab silently keeps the old one. The Worker can't
+   run Liquid, so it can't use the includes directly.
+
+   So it takes the RENDERED chrome from the live lab page and caches it. One
+   origin fetch per hour, not per request: a crawler hitting a thousand entity
+   pages still costs one. If the fetch fails we serve the last good shell, and
+   if there has never been one we render bare rather than 500 — the report is
+   the point, the chrome is dressing. */
+const SHELL_KEY = "shell:v1";
+const SHELL_TTL_MS = 60 * 60 * 1000;
+const LAB_URL = `${SITE}${BASE}/`;
+
+const between = (html, re) => (html.match(re) || [])[0] || "";
+
+/* Make every relative URL absolute against the lab page.
+   The lab declares its own assets relatively — `href="style.css?v=…"` — which
+   resolves to /labs/lookalike/style.css there and to
+   /labs/lookalike/companies/style.css here. That 404s, and the page renders
+   with the site chrome but none of the lab's own styling. */
+export function absolutize(html, base = LAB_URL) {
+  return String(html).replace(
+    /\b(href|src)="([^"]*)"/gi,
+    (m, attr, url) =>
+      /^(https?:|\/\/|\/|#|mailto:|data:|tel:)/i.test(url) || !url
+        ? m
+        : `${attr}="${new URL(url, base).toString()}"`
+  );
+}
+
+/* Cloudflare Rocket Loader rewrites <script> to type="<token>-text/javascript"
+   so it can defer execution. Copied verbatim onto a Worker-rendered page that
+   Rocket Loader may not process, the script would simply never run. */
+const stripRocketLoader = (html) =>
+  html.replace(/\stype="[a-f0-9]{16,}-text\/javascript"/gi, "");
+
+/** The mobile menu, if the lab's own toggle can't be recovered. */
+const FALLBACK_NAV = `<script>
+(function () {
+  var t = document.getElementById("navToggle"), m = document.getElementById("nav-mobile");
+  if (!t || !m) return;
+  t.addEventListener("click", function () {
+    var open = m.hasAttribute("hidden");
+    if (open) m.removeAttribute("hidden"); else m.setAttribute("hidden", "");
+    t.setAttribute("aria-expanded", String(open));
+  });
+})();
+</script>`;
+
+/** Pull the reusable chrome out of a rendered lab page. */
+export function extractShell(html) {
+  const head = between(html, /<head[\s\S]*?<\/head>/i);
+  const nav = stripRocketLoader(
+    between(html, /<script\b[^>]*>(?:(?!<\/script>)[\s\S])*navToggle[\s\S]*?<\/script>/i)
+  );
+  return {
+    // Stylesheets, font preconnects and the favicon, in their original order.
+    links: absolutize(
+      (head.match(/<link\b[^>]*>/gi) || [])
+        .filter((l) => /rel="(stylesheet|icon|preconnect)"/i.test(l))
+        .join("\n")
+    ),
+    header: absolutize(between(html, /<header id="header"[\s\S]*?<\/header>/i)),
+    footer: absolutize(between(html, /<footer class="footer"[\s\S]*?<\/footer>/i)),
+    navScript: nav || FALLBACK_NAV,
+  };
+}
+
+async function getShell(env, ctx) {
+  let cached = null;
+  try {
+    cached = await env.PAGES.get(SHELL_KEY, "json");
+  } catch { /* fall through to a fetch */ }
+
+  const fresh = cached && Date.now() - new Date(cached.fetchedAt).getTime() < SHELL_TTL_MS;
+  if (fresh) return cached.shell;
+
+  const refresh = (async () => {
+    try {
+      const res = await fetch(LAB_URL, { cf: { cacheTtl: 300 } });
+      if (!res.ok) return null;
+      const shell = extractShell(await res.text());
+      if (!shell.header) return null; // a shell without chrome is not an upgrade
+      await env.PAGES.put(SHELL_KEY, JSON.stringify({ fetchedAt: new Date().toISOString(), shell }));
+      return shell;
+    } catch {
+      return null;
+    }
+  })();
+
+  // With a stale copy in hand, refresh in the background and serve immediately.
+  if (cached?.shell) {
+    if (ctx?.waitUntil) ctx.waitUntil(refresh);
+    return cached.shell;
+  }
+  return (await refresh) || { links: "", header: "", footer: "", navScript: "" };
+}
+
 /* ── slugs ──────────────────────────────────────────────────────────────── */
 
 /** Readable, URL-safe, stable. Diacritics folded so "Renée" and "Renee" agree. */
@@ -141,7 +243,7 @@ const linkList = (obj) =>
  *   orphans. Matches without a page yet link out and gain an internal link once
  *   somebody searches them.
  */
-export function renderEntityPage(page, { linkedSlugs = new Map() } = {}) {
+export function renderEntityPage(page, { linkedSlugs = new Map(), shell = null } = {}) {
   const kind = page.kind === "company" ? "company" : "person";
   const p = page.profile || {};
   const canonical = urlFor(kind, page.slug);
@@ -192,6 +294,13 @@ export function renderEntityPage(page, { linkedSlugs = new Map() } = {}) {
 
   const updated = String(page.updatedAt || "").slice(0, 10);
 
+  const sh = shell || { links: "", header: "", footer: "", navScript: "" };
+
+  /* Structure mirrors site/index.html exactly: the shared header, then a
+     .hero, then .stage holding .card sections, then the shared footer. Reusing
+     the lab's own class names is what makes these pages indistinguishable from
+     it — .results, .card.match, .chips, .papers and .feed all pick up the lab
+     stylesheet without a single new rule. */
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -207,36 +316,49 @@ export function renderEntityPage(page, { linkedSlugs = new Map() } = {}) {
 <meta property="og:description" content="${esc(description)}">
 <meta property="og:image" content="${SITE}/images/site-logo.png">
 <meta property="twitter:card" content="summary_large_image">
-<link rel="icon" type="image/x-icon" href="/favicon.ico">
-<link rel="stylesheet" href="/css/style.css">
-<link rel="stylesheet" href="${BASE}/style.css">
+<meta property="twitter:title" content="${esc(title)}">
+<meta property="twitter:description" content="${esc(description)}">
+${sh.links}
 <script type="application/ld+json">
 ${jsonLd(page, kind, canonical)}
 </script>
 </head>
 <body>
+${sh.header}
+
 <header class="hero">
   <span class="lab-eyebrow"><a href="${BASE}/">CANONICAL LABS · LOOKALIKE FINDER</a></span>
   <h1>${esc(p.name)}</h1>
   <p>${esc([p.current_role, p.current_company, p.location].filter(Boolean).join(" · "))}</p>
 </header>
 
-<main class="stage">
-  ${p.arc ? `<section class="card source-card"><p class="label">${kind === "company" ? "What they do" : "Career arc"}</p><p class="arc">${esc(p.arc)}</p>
+<section class="stage">
+  ${p.arc ? `<div class="card source-card">
+    <div class="source-head">
+      <div>
+        <h2 class="source-name">${esc(p.name)}</h2>
+        <p class="source-sub">${esc([p.current_role, p.current_company, p.location].filter(Boolean).join(" · "))}</p>
+      </div>
+      <div class="links">${linkList(p)}</div>
+    </div>
+    <p class="label">${kind === "company" ? "What they do" : "Career arc"}</p>
+    <p class="arc">${esc(p.arc)}</p>
     ${traits ? `<p class="label">Defining traits</p><div class="chips">${traits}</div>` : ""}
-    <div class="links">${linkList(p)}</div></section>` : ""}
+  </div>` : ""}
 
   ${matches ? `<h2 class="results-title">${kind === "company" ? "Companies with a similar shape" : "People with similar career DNA"}</h2>
   <div class="results">${matches}</div>` : ""}
 
-  ${papers ? `<h2 class="results-title">Related research on arXiv</h2><div class="papers">${papers}</div>` : ""}
+  ${papers ? `<h2 class="results-title">Related research on arXiv</h2>
+  <p class="papers-sub">Who else is working on this.</p>
+  <div class="papers">${papers}</div>` : ""}
 
   ${feed ? `<h2 class="results-title">Latest activity</h2>
   <p class="papers-sub">Newest first. <span class="feed-caveat">Dates are publisher estimates and may be approximate.</span></p>
   <div class="feed">${feed}</div>` : ""}
 
-  <section class="card entity-footer">
-    <p class="entity-updated">Last updated ${esc(updated)}. <a href="${BASE}/?d=${encodeURIComponent(page.input || p.name)}">Re-run this search</a>.</p>
+  <div class="card entity-footer">
+    <p class="entity-updated">Last updated ${esc(updated)}. <a href="${BASE}/?d=${encodeURIComponent(page.input || p.name)}">Run this search again</a>.</p>
     <p class="entity-disclaimer">
       This page was generated by an AI system from publicly available web sources.
       It may be incomplete or inaccurate${kind === "person" ? ", and may describe a different person with the same name" : ""}.
@@ -244,8 +366,11 @@ ${jsonLd(page, kind, canonical)}
         ? `<a href="${BASE}/remove/people/${encodeURIComponent(page.slug)}">This is me — remove this page</a>.`
         : `<a href="${BASE}/remove/companies/${encodeURIComponent(page.slug)}">Request removal</a>.`}
     </p>
-  </section>
-</main>
+  </div>
+</section>
+
+${sh.footer}
+${sh.navScript}
 </body>
 </html>`;
 }
@@ -279,7 +404,7 @@ export function renderSitemap(entries) {
  * Reads KV and nothing else. No model call, no Exa call, no quota — crawlers
  * hit these constantly and a page view must never cost money.
  */
-export async function handleSiteRequest(request, env) {
+export async function handleSiteRequest(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname;
 
@@ -350,7 +475,8 @@ export async function handleSiteRequest(request, env) {
     }
   }
 
-  const html = renderEntityPage(page, { linkedSlugs });
+  const shell = await getShell(env, ctx);
+  const html = renderEntityPage(page, { linkedSlugs, shell });
   const { index } = indexDecision(page);
   return new Response(html, {
     headers: {
