@@ -157,3 +157,59 @@ A wholesale `cp site/index.html → labs/lookalike/` re-inlines the header and t
 shared chrome drifts. Copy `app.js`/`style.css` only; hand-port markup changes.
 The front matter in the canonical.cc file carries a comment saying the same thing —
 keep it there.
+
+## Entity pages + activity feed (2026-08-10)
+
+### Naming research (parked)
+
+Explored giving the lab its own domain; decision was to stay on
+`canonical.cc/labs/lookalike`. Keeping the availability research so it isn't
+re-done: **verified available** against each registry (with a control domain,
+after three earlier check methods gave false results) —
+`comps.vc` `akin.vc` `cognate.vc` `peerset.vc` `likeness.vc` `isomorph.vc`
+`semblance.vc` `lookalike.vc` `peerset.io`. Every obvious `.com` is taken.
+`akin.io` is registry-reserved "platinum" — purchase by negotiation.
+Recommendation was **comps.vc** ("pull the comps" is what the audience already
+says, and the TLD completes the phrase).
+
+Note for re-checking: local `whois <domain>.vc` returns IANA's record for the
+`.vc` TLD itself, identical for registered and unregistered names. Query
+`whois -h whois.identitydigital.services` and always include a junk control.
+
+### Feed (Phase A) ✅
+
+- [x] `src/feed.js` — Exa (the only dated channel) + OpenRouter native search
+      (URLs, no dates) + Gemini (domains only — its groundingChunks carry a
+      vertexaisearch redirect, not the source)
+- [x] Dates come only from Exa; undated items go to a separate block rather
+      than being guessed into the ordering
+- [x] Social/code reached via `includeDomains` — Exa has no tweet/github/
+      linkedin category
+
+### Entity pages (Phase B) ✅ built, NOT live
+
+- [x] `src/pages.js` — slugs, indexing gate, server-rendered HTML + JSON-LD,
+      sitemap, routing with passthrough, removal form
+- [x] Worker route handler wired with absolute fallthrough: anything
+      unrecognised, and any thrown error, returns `fetch(request)` to origin
+- [x] `storePage` — only runs passing `indexDecision()` earn a URL; slug is
+      stable per sourceHash so re-searching doesn't mint a second page
+- [x] `POST /remove` — honoured immediately without proof, posts to Slack,
+      reversible by clearing `suppressed`
+- [x] PAGES KV namespace created: `27b24542f15f4a52b4403f506915a1a3`
+- [x] 80 tests. Two guarantees measured rather than asserted: a page render
+      makes **zero** outbound requests, and a thrown error still passes
+      through to origin instead of 500ing the live lab page.
+- [x] Found and fixed a real XSS while testing: `JSON.stringify` escapes quotes
+      but not `<`, so a model-supplied name containing `</script>` broke out of
+      the JSON-LD block. Now escaped as `<` etc.
+
+### Blocked on you
+
+- [ ] **The route is commented out in `wrangler.toml`.** Uncommenting it puts
+      this Worker in front of GitHub Pages for `/labs/lookalike/*`. That is the
+      one change here that can affect a page which currently cannot fail.
+- [ ] `wrangler secret put GEMINI_API_KEY` (billing-enabled). Without it the
+      Gemini discovery channel no-ops and the feed is Exa + OpenRouter only.
+- [ ] `robots.txt` in anandiyer.github.io should reference
+      `/labs/lookalike/sitemap.xml` once the route is live.

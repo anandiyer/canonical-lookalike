@@ -19,6 +19,8 @@ import {
 } from "./safety.js";
 import { promptsFor, classifyPrompt, topicsPrompt } from "./entity.js";
 import { searchArxiv } from "./papers.js";
+import { buildFeed } from "./feed.js";
+import { handleSiteRequest, slugify, resolveSlug, indexDecision } from "./pages.js";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
@@ -64,6 +66,24 @@ const DENYLIST_MAX = 25;
 
 export default {
   async fetch(request, env, ctx) {
+    // ── public site route (www.canonical.cc/labs/lookalike/*) ────────────
+    //
+    // This Worker now sits in front of GitHub Pages for the lab's own path.
+    // That page currently cannot fail, so the contract is absolute: anything
+    // we don't positively recognise, and ANY error at all, falls through to
+    // the origin. The worst outcome of a bug in here is "the normal lab page
+    // loaded" — never a 500 on a live page.
+    if (new URL(request.url).hostname.endsWith("canonical.cc") &&
+        !new URL(request.url).hostname.startsWith("labs-api")) {
+      try {
+        const served = await handleSiteRequest(request, env);
+        if (served) return served;
+      } catch (err) {
+        console.error("site route failed, passing through:", String(err?.message || err));
+      }
+      return fetch(request);
+    }
+
     const origin = request.headers.get("Origin") || "";
     const cors = corsHeaders(origin, env);
 
@@ -72,6 +92,7 @@ export default {
     const url = new URL(request.url);
     if (request.method !== "POST") return json({ error: "POST only" }, 405, cors);
     if (url.pathname === "/feedback") return handleFeedback(request, env, ctx, cors);
+    if (url.pathname === "/remove") return handleRemove(request, env, ctx, cors);
     if (url.pathname !== "/lookalike") return json({ error: "not found" }, 404, cors);
 
     let body;
@@ -244,7 +265,8 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
   // (a company site resolves to that company by construction — there is no
   // same-name cross-talk to catch). Running it for companies would produce a
   // warning banner that is always wrong.
-  if (entity === "person" && !verifyAnchor(profile, anchors)) {
+  const anchorUnverified = entity === "person" && !verifyAnchor(profile, anchors);
+  if (anchorUnverified) {
     send({
       type: "anchor_unverified",
       anchor: primary.anchor,
@@ -265,19 +287,17 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
   });
   const traits = traitsObj.traits || [];
   send({ type: "stage", step: "traits", state: "done" });
-  send({
-    type: "profile",
-    profile: {
-      name: profile.name,
-      current_role: profile.current_role,
-      current_company: profile.current_company,
-      location: profile.location,
-      arc: profile.arc || profile.company_description,
-      linkedin: validateOutputUrl(profile.linkedin, corpusHosts(evidence)) || anchorURL(anchors, "linkedin-person"),
-      x: validateOutputUrl(profile.x, corpusHosts(evidence)) || anchorURL(anchors, "x"),
-      traits,
-    },
-  });
+  const profileEvent = {
+    name: profile.name,
+    current_role: profile.current_role,
+    current_company: profile.current_company,
+    location: profile.location,
+    arc: profile.arc || profile.company_description,
+    linkedin: validateOutputUrl(profile.linkedin, corpusHosts(evidence)) || anchorURL(anchors, "linkedin-person"),
+    x: validateOutputUrl(profile.x, corpusHosts(evidence)) || anchorURL(anchors, "x"),
+    traits,
+  };
+  send({ type: "profile", profile: profileEvent });
 
   // 3 — query generation  (CHEAP — mechanical)
   send({ type: "stage", step: "queries", state: "active" });
@@ -375,6 +395,8 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
   // Runs LAST and can only ever add. Everything above has already been sent, so
   // a failure here costs the user nothing they were waiting for — which is why
   // it is allowed to be best-effort rather than fatal.
+  let lastPapers = [];
+  let lastFeed = null;
   send({ type: "stage", step: "papers", state: "active" });
   send({ type: "status", text: "Looking for related research on arXiv…" });
   try {
@@ -389,11 +411,57 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
       // No topics means an honest empty block, not a failed run.
     }
     const { papers, reason } = await searchArxiv(topics, { limit: 6 });
+    lastPapers = papers;
     send({ type: "papers", papers, topics, reason });
     send({ type: "stage", step: "papers", state: "done" });
   } catch (err) {
     send({ type: "papers", papers: [], topics: [], reason: "the research lookup failed this run" });
     send({ type: "stage", step: "papers", state: "done" });
+  }
+
+  // 7 — recent activity across the source and its matches
+  //
+  // Last stage, same best-effort contract as papers: everything above has
+  // already streamed, so a failure here costs the user nothing they waited for.
+  send({ type: "stage", step: "feed", state: "active" });
+  try {
+    const feedEntities = [
+      { name: profile.name || primary.anchor },
+      // role/company/url let the feed disambiguate a generic match name.
+      ...matches.map((m) => ({ name: m.name, role: m.role, company: m.company, url: m.url })).filter((e) => e.name),
+    ];
+    const feed = await buildFeed(env, feedEntities, { notify });
+    lastFeed = feed;
+    send({ type: "feed", ...feed });
+  } catch (err) {
+    console.error("feed stage failed:", String(err?.message || err));
+    send({ type: "feed", items: [], undated: [], sources: [], reason: "the activity lookup failed this run" });
+  }
+  send({ type: "stage", step: "feed", state: "done" });
+
+  // Persist the entity page. Only successful, resolved runs earn a public URL —
+  // indexDecision() is the same gate that decides whether it may be indexed, so
+  // a page and its robots directive can never disagree.
+  const page = {
+    kind: entity,
+    input,
+    sourceHash,
+    profile: { ...profileEvent, traits },
+    matches,
+    papers: lastPapers,
+    feed: lastFeed,
+    anchorUnverified,
+    confidence: classification.confidence,
+    updatedAt: new Date().toISOString(),
+  };
+  if (indexDecision(page).index) {
+    try {
+      const url = await storePage(env, ctx, page);
+      if (url) send({ type: "page", url });
+    } catch (err) {
+      // A page write must never fail a run the user already has results for.
+      console.error("page store failed:", String(err?.message || err));
+    }
   }
 
   send({ type: "status", text: "" });
@@ -841,4 +909,76 @@ function json(obj, status, cors) {
     status,
     headers: { ...cors, "Content-Type": "application/json" },
   });
+}
+
+/* ── entity pages ─────────────────────────────────────────────────────────
+   Written only from runs that pass indexDecision(). Two keys per entity:
+
+     slug:<kind>:<slug>  → sourceHash   (the lookup a request resolves through)
+     page:<sourceHash>   → the payload  (what gets rendered)
+
+   Keyed on sourceHash rather than slug so re-searching the same entity updates
+   its existing page instead of creating a second one under a near-identical
+   name. */
+async function storePage(env, ctx, page) {
+  if (!env.PAGES) return null;
+
+  const base = slugify(page.profile?.name) || page.sourceHash;
+
+  // Does this entity already own a URL? If so keep it — inbound links and
+  // whatever ranking the page has accumulated are attached to that slug, and
+  // silently moving it would throw both away.
+  const existing = await env.PAGES.get(`owner:${page.sourceHash}`);
+  let slug = existing;
+
+  if (!slug) {
+    const taken = new Map();
+    const holder = await env.PAGES.get(`slug:${page.kind}:${base}`);
+    if (holder) taken.set(base, holder);
+    slug = resolveSlug({ base, sourceHash: page.sourceHash, taken });
+  }
+
+  const stored = { ...page, slug };
+  const write = Promise.all([
+    env.PAGES.put(`page:${page.sourceHash}`, JSON.stringify(stored)),
+    env.PAGES.put(`slug:${page.kind}:${slug}`, page.sourceHash),
+    env.PAGES.put(`owner:${page.sourceHash}`, slug),
+  ]);
+  // Awaited when we can, but never allowed to hold up the stream if the
+  // invocation is ending — ctx.waitUntil keeps it alive either way.
+  if (ctx?.waitUntil) ctx.waitUntil(write);
+  await write;
+
+  return `https://www.canonical.cc/labs/lookalike/${page.kind === "company" ? "companies" : "people"}/${slug}`;
+}
+
+/* POST /remove — the opt-out.
+ *
+ * Honoured immediately and without proof. That asymmetry is deliberate: a false
+ * removal costs us one page, a false retention costs a real person a public
+ * profile they didn't ask for and can't correct. Every removal posts to Slack
+ * so it can be reviewed and reversed by hand if it turns out to be abuse. */
+async function handleRemove(request, env, ctx, cors) {
+  const body = await request.json().catch(() => ({}));
+  const kind = body.kind === "companies" || body.kind === "company" ? "company" : "person";
+  const slug = String(body.slug || "").slice(0, 120).toLowerCase();
+  if (!slug) return json({ error: "missing slug" }, 400, cors);
+  if (!env.PAGES) return json({ ok: true }, 200, cors);
+
+  const key = await env.PAGES.get(`slug:${kind}:${slug}`);
+  if (!key) return json({ ok: true }, 200, cors); // nothing to remove; don't confirm existence
+
+  const page = await env.PAGES.get(`page:${key}`, "json");
+  if (page) {
+    await env.PAGES.put(`page:${key}`, JSON.stringify({ ...page, suppressed: true, suppressedAt: new Date().toISOString() }));
+  }
+
+  if (env.FEEDBACK_WEBHOOK) {
+    postWebhook(ctx, env.FEEDBACK_WEBHOOK, {
+      text: `:no_entry: *Lookalike page removal requested*\n<https://www.canonical.cc/labs/lookalike/${kind === "company" ? "companies" : "people"}/${slug}|${slug}> (${kind})` +
+        `\n_Honoured immediately. Reverse by clearing \`suppressed\` on \`page:${key}\`._` +
+        (body.reason ? `\n> ${String(body.reason).slice(0, 300)}` : ""),
+    });
+  }
+  return json({ ok: true }, 200, cors);
 }

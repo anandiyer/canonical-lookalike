@@ -139,7 +139,7 @@ test("a LinkedIn profile runs the person pipeline end to end", async () => {
 
     // Every stage reached `done`, including the new one.
     const done = events.filter((e) => e.type === "stage" && e.state === "done").map((e) => e.step);
-    assert.deepEqual(done.sort(), ["ingest", "papers", "queries", "retrieve", "score", "traits"]);
+    assert.deepEqual(done.sort(), ["feed", "ingest", "papers", "queries", "retrieve", "score", "traits"]);
 
     const results = events.find((e) => e.type === "results");
     assert.equal(results.entity, "person");
