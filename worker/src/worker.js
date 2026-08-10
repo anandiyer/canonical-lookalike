@@ -25,6 +25,36 @@ const WEB_PLUGIN = { id: "web", max_results: 8 };
 // per IP per day is plenty.
 const REFINE_LIMIT = 3;
 
+/* ── feedback-driven memory ───────────────────────────────────────────────
+   Thumbs-down votes teach the retriever. Two independent signals:
+
+     • a GLOBAL domain denylist — domains repeatedly voted down stop being
+       retrieved for anyone (content farms, scraper mirrors, listicles)
+     • a PER-SOURCE exclusion list — URLs voted down for one source person are
+       suppressed only for that person, so a legitimate site that simply
+       returned the wrong match isn't punished globally
+
+   The allowlist is the safety valve: these domains host so many real people
+   that a handful of bad matches must never take the whole domain out of the
+   index. Without it, two thumbs-down on a LinkedIn result would blind the
+   retriever to LinkedIn entirely. */
+const DENYLIST_ALLOWLIST = new Set([
+  "linkedin.com",
+  "x.com",
+  "twitter.com",
+  "crunchbase.com",
+  "github.com",
+  "wikipedia.org",
+  "bloomberg.com",
+  "forbes.com",
+  "techcrunch.com",
+]);
+// Two independent down-votes before a domain is dropped — one is noise.
+const DENYLIST_THRESHOLD = 2;
+// Exa caps excludeDomains, and an unbounded list would also mean an unbounded
+// request body on every search.
+const DENYLIST_MAX = 25;
+
 export default {
   async fetch(request, env, ctx) {
     const origin = request.headers.get("Origin") || "";
@@ -34,7 +64,7 @@ export default {
 
     const url = new URL(request.url);
     if (request.method !== "POST") return json({ error: "POST only" }, 405, cors);
-    if (url.pathname === "/feedback") return handleFeedback(request, env, cors);
+    if (url.pathname === "/feedback") return handleFeedback(request, env, ctx, cors);
     if (url.pathname !== "/lookalike") return json({ error: "not found" }, 404, cors);
 
     let body;
@@ -98,6 +128,12 @@ export default {
 // ── pipeline ───────────────────────────────────────────────────────────────
 async function runPipeline({ input, hints, env, ctx, send, remaining, ip, day }) {
   send({ type: "quota", remaining });
+  // Correlates a later thumbs-up/down back to the run that produced the result,
+  // so a vote can be attributed to a source person rather than floating free.
+  // Sent before anything else can fail — the client stores it and attaches it
+  // to every feedback POST.
+  const runId = crypto.randomUUID();
+  send({ type: "runid", runId });
   // Hybrid: cheap model for mechanical steps, strong model for reasoning.
   const CHEAP = env.MODEL_CHEAP || "google/gemini-2.5-flash";
   const STRONG = env.MODEL_STRONG || "anthropic/claude-sonnet-4.5";
@@ -117,6 +153,12 @@ async function runPipeline({ input, hints, env, ctx, send, remaining, ip, day })
     if (ha.kind !== "unknown") anchors.push(ha);
   }
   const primary = anchors[0];
+
+  // Stable identity for "this source person", used to scope remembered
+  // thumbs-down URLs. Keyed off the canonical anchor rather than the raw input
+  // so the same person pasted two ways shares one memory.
+  const sourceKey = primary.anchor || input;
+  const sourceHash = hashKey(String(sourceKey).toLowerCase());
 
   // Two-pronged Exa evidence gathering:
   //   (a) /search neural over each anchor URL → pages that LINK TO the profile
@@ -226,13 +268,25 @@ async function runPipeline({ input, hints, env, ctx, send, remaining, ip, day })
   // 4 — candidate retrieval (Exa neural search, merged + deduped)
   send({ type: "stage", step: "retrieve", state: "active" });
   send({ type: "status", text: `Searching the web across ${queries.length} trait queries…` });
+  // What past thumbs-down votes have taught us, applied at retrieval time:
+  //   • denylist    — global, domain-level, suppressed for everyone
+  //   • excludeUrls — this source person only, URL-level
+  // Deliberately applied HERE and not during evidence gathering: the denylist
+  // must never interfere with identifying the source person, only with who we
+  // suggest as a match.
+  const [denylist, excludeUrls] = await Promise.all([
+    loadDenylist(env),
+    loadSourceExclusions(env, sourceHash),
+  ]);
+
   const seen = new Set();
   const candidates = [];
-  const searches = await Promise.all(queries.map((q) => exaSearch(env, q).catch(() => [])));
+  const searches = await Promise.all(queries.map((q) => exaSearch(env, q, denylist).catch(() => [])));
   for (const results of searches) {
     for (const r of results) {
       const key = (r.url || r.title || "").toLowerCase();
       if (!key || seen.has(key)) continue;
+      if (r.url && excludeUrls.has(normalizeUrl(r.url))) continue;
       seen.add(key);
       candidates.push({
         title: r.title,
@@ -246,6 +300,20 @@ async function runPipeline({ input, hints, env, ctx, send, remaining, ip, day })
   candidates.length = Math.min(candidates.length, 18);
   send({ type: "status", text: `Found ${candidates.length} candidates — scoring against the trait vector…` });
   send({ type: "stage", step: "retrieve", state: "done" });
+
+  // Persist what this run actually did, so a vote arriving minutes later can be
+  // resolved back to its source person. Fire-and-forget via ctx.waitUntil — a
+  // KV write must not sit on the critical path of the user's stream.
+  storeRun(env, ctx, {
+    runId,
+    ts: new Date().toISOString(),
+    input,
+    sourceKey,
+    sourceHash,
+    name: profile.name || "",
+    queries,
+    candidateUrls: candidates.map((c) => c.url).filter(Boolean),
+  });
 
   // 5 — score + rank  (STRONG — nuanced reasoning over the trait vector)
   send({ type: "stage", step: "score", state: "active" });
@@ -426,25 +494,43 @@ function sanitizeHints(h) {
 }
 
 // POST /feedback — store quality feedback durably in KV (+ optional webhook).
-async function handleFeedback(request, env, cors) {
+//
+// Two shapes arrive here: a free-text comment, and a per-result thumbs vote.
+// Either alone is valid — requiring a comment would have made a thumbs-up
+// impossible to record, which is exactly the bug this signature fixes.
+async function handleFeedback(request, env, ctx, cors) {
   let body;
   try { body = await request.json(); } catch { return json({ error: "bad json" }, 400, cors); }
+  const verdict = body.verdict === "up" || body.verdict === "down" ? body.verdict : null;
   const comment = (body.comment || "").trim();
-  if (!comment) return json({ error: "empty comment" }, 400, cors);
+  if (!verdict && !comment) return json({ error: "empty feedback" }, 400, cors);
 
-  // light anti-spam: cap feedback per IP per day
+  // light anti-spam: cap feedback per IP per day. Higher than the comment-only
+  // era allowed — a single session can legitimately vote on every result.
   const ip = request.headers.get("CF-Connecting-IP") || "anon";
   const day = new Date().toISOString().slice(0, 10);
   const fbKey = `fbc:${ip}:${day}`;
   const n = parseInt((await env.RL.get(fbKey)) || "0", 10);
-  if (n >= 30) return json({ error: "rate_limited" }, 429, cors);
+  if (n >= 60) return json({ error: "rate_limited" }, 429, cors);
   await env.RL.put(fbKey, String(n + 1), { expirationTtl: 60 * 60 * 36 });
+
+  const runId = String(body.runId || "").slice(0, 64);
+  const resultUrl = String(body.resultUrl || "").slice(0, 500);
+  // A vote only teaches the retriever when we can tie it to a specific result
+  // in a specific run. Without both, it's still stored as feedback, just not
+  // acted on — better than guessing which result was meant.
+  if (verdict && runId && resultUrl) {
+    await applyVote(env, { runId, resultUrl, verdict });
+  }
 
   const record = {
     ts: new Date().toISOString(),
     ip,
+    runId,
+    verdict,
+    resultUrl,
     input: String(body.input || "").slice(0, 300),
-    target: String(body.target || "").slice(0, 120),   // 'source' or a match name
+    target: String(body.target || body.resultName || "").slice(0, 120), // 'source' or a match name
     comment: comment.slice(0, 2000),
   };
   await env.RL.put(
@@ -454,18 +540,142 @@ async function handleFeedback(request, env, cors) {
   );
   if (env.FEEDBACK_WEBHOOK) {
     // Slack incoming webhooks need a {text|blocks} payload; everything else
-    // (Make/Zapier/etc.) accepts the raw record.
+    // (Make/Zapier/etc.) accepts the raw record. Backgrounded rather than
+    // awaited — a slow Slack must not hold up the user's thumbs click.
     const isSlack = env.FEEDBACK_WEBHOOK.includes("hooks.slack.com");
-    const payload = isSlack ? slackMessage(record) : record;
-    try {
-      await fetch(env.FEEDBACK_WEBHOOK, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-    } catch { /* non-fatal */ }
+    postWebhook(ctx, env.FEEDBACK_WEBHOOK, isSlack ? slackMessage(record) : record);
   }
   return json({ ok: true }, 200, cors);
+}
+
+/* ── feedback memory ──────────────────────────────────────────────────────
+   All of this lives in the RL namespace under distinct key prefixes:
+
+     run:<runId>          what one run retrieved        (120d)
+     vote:<runId>:<hash>  one user's verdict per result (180d, idempotent)
+     feedback:agg         global {domains:{d:count}}    (180d)
+     runmem:<sourceHash>  per-source {up:[],down:[]}    (180d)
+*/
+
+/** Bare registrable-ish host, for domain-level aggregation. */
+function domainOf(url) {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
+/** Collapse the cosmetic variants of one URL so a vote lands on one key. */
+function normalizeUrl(url) {
+  try {
+    const u = new URL(url);
+    u.hash = "";
+    u.searchParams.delete("ref"); // our own outbound ?ref=canonicalcc
+    return u.toString().replace(/\/$/, "").toLowerCase();
+  } catch {
+    return String(url || "").toLowerCase();
+  }
+}
+
+/** djb2 — short, stable, and non-cryptographic on purpose: these are cache
+    keys, not secrets, and Workers has no sync hash primitive. */
+function hashKey(s) {
+  let h = 5381;
+  const str = String(s || "");
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+async function loadMem(env, key) {
+  try {
+    return JSON.parse((await env.RL.get(key)) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+async function loadAgg(env) {
+  try {
+    return JSON.parse((await env.RL.get("feedback:agg")) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+async function loadRun(env, runId) {
+  if (!runId) return null;
+  try {
+    return JSON.parse((await env.RL.get(`run:${runId}`)) || "null");
+  } catch {
+    return null;
+  }
+}
+
+/** Domains with enough independent down-votes to stop retrieving globally. */
+async function loadDenylist(env) {
+  const agg = await loadAgg(env);
+  return Object.entries(agg.domains || {})
+    .filter(([d, c]) => c >= DENYLIST_THRESHOLD && !DENYLIST_ALLOWLIST.has(d))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, DENYLIST_MAX)
+    .map(([d]) => d);
+}
+
+/** URLs voted down for THIS source person — suppressed only for them. */
+async function loadSourceExclusions(env, sourceHash) {
+  if (!sourceHash) return new Set();
+  const mem = await loadMem(env, `runmem:${sourceHash}`);
+  return new Set((mem.down || []).map(normalizeUrl));
+}
+
+function storeRun(env, ctx, record) {
+  // Losing a run record costs a future vote, not this one.
+  const p = env.RL.put(`run:${record.runId}`, JSON.stringify(record), { expirationTtl: 60 * 60 * 24 * 120 }).catch(() => {});
+  if (ctx?.waitUntil) ctx.waitUntil(p);
+}
+
+/**
+ * Record a vote and fold it into both memories.
+ *
+ * Idempotent per (run, result): re-clicking the same thumb is a no-op, and
+ * switching thumbs reverses the previous vote's effect rather than
+ * double-counting it. Without that, a user toggling up/down could drive a
+ * domain onto the global denylist single-handedly.
+ */
+async function applyVote(env, { runId, resultUrl, verdict }) {
+  const nurl = normalizeUrl(resultUrl);
+  const domain = domainOf(resultUrl);
+  const voteKey = `vote:${runId}:${hashKey(nurl)}`;
+  const prev = (await env.RL.get(voteKey)) || null;
+  if (prev === verdict) return;
+
+  const TTL = 60 * 60 * 24 * 180;
+
+  // Global domain tally. Allowlisted domains are counted for nobody — see the
+  // note on DENYLIST_ALLOWLIST.
+  if (domain && !DENYLIST_ALLOWLIST.has(domain)) {
+    const agg = await loadAgg(env);
+    agg.domains = agg.domains || {};
+    if (prev === "down") agg.domains[domain] = Math.max(0, (agg.domains[domain] || 0) - 1);
+    if (verdict === "down") agg.domains[domain] = (agg.domains[domain] || 0) + 1;
+    if (!agg.domains[domain]) delete agg.domains[domain];
+    await env.RL.put("feedback:agg", JSON.stringify(agg), { expirationTtl: TTL });
+  }
+
+  // Per-source memory, so "not this person, for this person" is learnable.
+  const run = await loadRun(env, runId);
+  if (run?.sourceHash) {
+    const memKey = `runmem:${run.sourceHash}`;
+    const mem = await loadMem(env, memKey);
+    mem.down = (mem.down || []).filter((u) => u !== nurl);
+    mem.up = (mem.up || []).filter((u) => u !== nurl);
+    if (verdict === "down") mem.down = [...mem.down, nurl].slice(-50);
+    if (verdict === "up") mem.up = [...mem.up, nurl].slice(-50);
+    await env.RL.put(memKey, JSON.stringify(mem), { expirationTtl: TTL });
+  }
+
+  await env.RL.put(voteKey, verdict, { expirationTtl: TTL });
 }
 
 // Forward a search request to Slack (#hack-central) for analytics. Reuses the
@@ -514,14 +724,19 @@ function postWebhook(ctx, webhook, payload) {
 
 // Format a feedback record as a Slack mrkdwn message.
 function slackMessage(r) {
+  // A thumbs vote carries no comment, so every optional line is dropped rather
+  // than rendered as an empty field — otherwise every vote posts a message with
+  // a blank "*Comment:*" line and the channel becomes unreadable.
+  const v = r.verdict === "up" ? " :thumbsup:" : r.verdict === "down" ? " :thumbsdown:" : "";
   return {
     text: [
-      ":mag: *New Lookalike Finder feedback*",
+      `:mag: *New Lookalike Finder feedback*${v}`,
       `*On:* ${r.target || "—"}`,
+      r.resultUrl ? `*URL:* ${r.resultUrl}` : null,
       `*Searched:* \`${r.input || "—"}\``,
-      `*Comment:* ${r.comment}`,
+      r.comment ? `*Comment:* ${r.comment}` : null,
       `_${r.ts} · IP ${r.ip}_`,
-    ].join("\n"),
+    ].filter(Boolean).join("\n"),
   };
 }
 
@@ -573,7 +788,7 @@ async function llmJSON(env, { model, max_tokens, system, prompt, web, notify, te
   }
 }
 
-async function exaSearch(env, query) {
+async function exaSearch(env, query, excludeDomains) {
   const res = await fetch(EXA_SEARCH_URL, {
     method: "POST",
     headers: { "x-api-key": env.EXA_API_KEY, "content-type": "application/json" },
@@ -581,6 +796,9 @@ async function exaSearch(env, query) {
       query,
       type: "auto",
       numResults: 6,
+      // Feedback-driven denylist (only on candidate retrieval — evidence
+      // gathering passes no list, so source identification stays unaffected).
+      ...(excludeDomains && excludeDomains.length ? { excludeDomains } : {}),
       contents: { text: { maxCharacters: 500 } },
     }),
   });
