@@ -201,8 +201,31 @@ export function mergeFeed(raw, { max = MAX_ITEMS } = {}) {
 
 /* ── channels ───────────────────────────────────────────────────────────── */
 
+/* Exa sometimes returns a result with no title, or with the URL as its title —
+   which renders as a raw link in the timeline. Derive something readable from
+   the last path segment instead, which is nearly always the article slug. */
+export function readableTitle(rawTitle, url) {
+  const t = String(rawTitle || "").trim();
+  if (t && !/^https?:\/\//i.test(t)) return t.slice(0, 200);
+  try {
+    const u = new URL(url);
+    const seg = u.pathname.split("/").filter(Boolean).pop();
+    // No path to work with — the bare host is the honest label, and a hostname
+    // should not be title-cased into "Example.com".
+    if (!seg) return u.hostname.replace(/^www\./, "");
+    const words = decodeURIComponent(seg)
+      .replace(/\.(html?|php|aspx?)$/i, "")
+      .replace(/[-_]+/g, " ")
+      .trim();
+    if (!words) return u.hostname.replace(/^www\./, "");
+    return (words.charAt(0).toUpperCase() + words.slice(1)).slice(0, 200);
+  } catch {
+    return t.slice(0, 200);
+  }
+}
+
 const shape = (r, about) => ({
-  title: String(r.title || "").slice(0, 200),
+  title: readableTitle(r.title, r.url),
   url: r.url,
   // ONLY ever Exa's estimate. Never a model's opinion.
   date: /^\d{4}-\d{2}-\d{2}/.test(String(r.publishedDate || "")) ? String(r.publishedDate).slice(0, 10) : null,
@@ -272,7 +295,7 @@ async function openrouterDiscover(env, { name, about }) {
   return annotations
     .filter((a) => a?.type === "url_citation" && a.url_citation?.url)
     .map((a) => ({
-      title: String(a.url_citation.title || a.url_citation.url).slice(0, 200),
+      title: readableTitle(a.url_citation.title, a.url_citation.url),
       url: a.url_citation.url,
       date: null, // resolved via Exa below, never taken from the model
       author: "",

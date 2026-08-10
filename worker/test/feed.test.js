@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mergeFeed, classifySource, monthKey, windowStart, buildFeed, entityTokens, isAboutEntity, contextTokens } from "../src/feed.js";
+import { mergeFeed, classifySource, monthKey, windowStart, buildFeed, entityTokens, isAboutEntity, contextTokens, readableTitle } from "../src/feed.js";
 
 /* ── the date rule ───────────────────────────────────────────────────────── */
 
@@ -317,4 +317,22 @@ test("context tokens describe what an entity does and exclude filler", () => {
   assert.ok(c.includes("vector"));
   assert.ok(c.includes("database"));
   for (const junk of ["the", "and", "inc", "company"]) assert.ok(!c.includes(junk), `stop-word leaked: ${junk}`);
+});
+
+test("a missing or URL-shaped title becomes something readable", () => {
+  // Seen live: Exa returned no title for a pinecone.io newsroom post, so the
+  // row rendered as a raw URL.
+  assert.equal(
+    readableTitle("", "https://www.pinecone.io/newsroom/general-availability-of-pinecone-nexus/"),
+    "General availability of pinecone nexus"
+  );
+  assert.equal(
+    readableTitle("https://example.com/some-post", "https://example.com/some-post"),
+    "Some post"
+  );
+  // A real title is left alone.
+  assert.equal(readableTitle("Pinecone launches Nexus", "https://x.example/a"), "Pinecone launches Nexus");
+  // Nothing usable in the path → fall back to the host, not an empty row.
+  assert.equal(readableTitle("", "https://example.com/"), "example.com");
+  assert.equal(readableTitle("", "not a url"), "");
 });
