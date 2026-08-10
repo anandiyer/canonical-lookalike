@@ -11,15 +11,36 @@ workers_dev = true
 pattern = "labs-api.canonical.cc"
 custom_domain = true
 
-# The lab's own path on the public site, so entity pages can be server-rendered
-# for crawlers. This Worker now sits IN FRONT of GitHub Pages for these URLs.
+# Entity pages on the public site, server-rendered so crawlers can index them.
 #
-# Everything the Worker doesn't positively recognise — the lab page itself, its
-# assets, any unknown path — and any error at all, falls through to the origin
-# via `fetch(request)`. Rolling back is deleting this block and redeploying.
-#[[routes]]
-#pattern = "www.canonical.cc/labs/lookalike/*"
-#zone_name = "canonical.cc"
+# NARROW ON PURPOSE. The obvious pattern is /labs/lookalike/*, but that would
+# put this Worker in front of the lab page itself and every one of its assets —
+# turning a page that currently cannot fail into one that depends on a Worker,
+# and spending a Worker request on every asset load. A Worker that fails to
+# START can't be rescued by the passthrough in src/pages.js; Cloudflare serves
+# its own error page. These four patterns cover only URLs that do not exist on
+# GitHub Pages at all, so the lab page never touches the Worker and the blast
+# radius of a bug here is entity pages only.
+#
+# The passthrough stays as defence in depth: anything unrecognised, and any
+# thrown error, still returns fetch(request) to origin.
+#
+# Roll back by commenting these four blocks out and redeploying.
+[[routes]]
+pattern = "www.canonical.cc/labs/lookalike/people/*"
+zone_name = "canonical.cc"
+
+[[routes]]
+pattern = "www.canonical.cc/labs/lookalike/companies/*"
+zone_name = "canonical.cc"
+
+[[routes]]
+pattern = "www.canonical.cc/labs/lookalike/sitemap.xml"
+zone_name = "canonical.cc"
+
+[[routes]]
+pattern = "www.canonical.cc/labs/lookalike/remove/*"
+zone_name = "canonical.cc"
 
 # Restrict to the production origin once deployed (comma-separate for multiple).
 # Use "*" only while testing.

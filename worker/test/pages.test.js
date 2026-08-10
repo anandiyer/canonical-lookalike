@@ -227,7 +227,7 @@ test("a suppressed page is 410 Gone and noindex", async () => {
 
 test("the removal link on every page actually resolves", async () => {
   // If this 404s, the opt-out is a dead link and the whole policy is theatre.
-  const res = await get("/labs/lookalike/remove?slug=jane-roe&kind=people", { PAGES: seeded() });
+  const res = await get("/labs/lookalike/remove/people/jane-roe", { PAGES: seeded() });
   assert.ok(res, "the removal page must be handled, not passed through to a 404");
   assert.equal(res.status, 200);
   const html = await res.text();
