@@ -146,3 +146,14 @@ touching either.
 - [ ] `gatherEvidence` treats a company website like any other anchor (one Exa
       search + contents). A company would likely do better with an about/
       careers/pricing crawl, closer to what canonical-aeo does.
+
+### Sync hazard found the hard way (2026-08-10)
+
+`labs/lookalike/index.html` on canonical.cc uses Jekyll front matter +
+`{% include %}` for the shared header/footer, like every other lab. `site/index.html`
+here inlines them so the repo stands alone. **They are different files by design.**
+
+A wholesale `cp site/index.html → labs/lookalike/` re-inlines the header and the
+shared chrome drifts. Copy `app.js`/`style.css` only; hand-port markup changes.
+The front matter in the canonical.cc file carries a comment saying the same thing —
+keep it there.

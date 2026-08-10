@@ -56,6 +56,29 @@ worker/      → Cloudflare Worker
   test/          node --test, no network
 ```
 
+## Syncing to canonical.cc
+
+`site/` is the source for **`app.js` and `style.css` only** — those copy straight
+across to `anandiyer.github.io/labs/lookalike/`.
+
+**`index.html` does NOT copy.** The two versions diverge on purpose:
+
+| | `site/index.html` (here) | `labs/lookalike/index.html` (canonical.cc) |
+|---|---|---|
+| header / footer | inlined, so the repo stands alone | `{% include %}`, shared with every other lab |
+| internal links | absolute `https://canonical.cc/…` | root-relative `/…` |
+| shared asset bust | pinned | `{{ site.asset_version }}` |
+| front matter | none | required — without it Jekyll ships the tags as literal text |
+
+Copying this file over the canonical.cc one re-inlines the header and the
+shared chrome silently drifts out of sync with the other labs. Port markup
+changes by hand instead, and keep the front-matter comment that says so.
+
+```bash
+cp site/app.js site/style.css ../anandiyer.github.io/labs/lookalike/
+# then hand-port any index.html change, preserving front matter + includes
+```
+
 ## Input safety
 
 Four boundaries, because this takes a URL from an anonymous stranger, fetches
