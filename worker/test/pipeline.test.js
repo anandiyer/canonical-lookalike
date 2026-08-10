@@ -270,3 +270,30 @@ test("a poisoned link from a snippet never reaches the results payload", async (
     restore();
   }
 });
+
+/* ── entity-aware copy ───────────────────────────────────────────────────── */
+
+test("the classified event carries what the UI needs to word the refine copy", async () => {
+  // The page derives "Wrong person?" / "Wrong company?" and the refine modal
+  // title from this one field. If it ever stops being emitted, or stops being
+  // one of these two values, the affordance silently says the wrong noun.
+  const { restore } = installStubs({
+    exaResults: EXA,
+    llm: [
+      ["Reconstruct the company profile", { name: "Northwind", current_role: "billing", arc: "Billing." }],
+      ["distinctive trait dimensions", { traits: [{ axis: "wedge", value: "b", weight: 1 }] }],
+      ["neural-search queries", { queries: ["q"] }],
+      ["score candidate companies", { matches: [{ name: "Acme", role: "r", url: "https://acme.co/about", score: 0.8, axes: [], note: "" }] }],
+      ["ACADEMIC RESEARCH TOPICS", { topics: [] }],
+    ],
+  });
+  try {
+    const events = await collect(await post("northwind.io", env()));
+    const classified = events.find((e) => e.type === "classified");
+    assert.ok(classified, "the UI has nothing to word the copy from");
+    assert.ok(["person", "company"].includes(classified.entity), `unexpected entity: ${classified.entity}`);
+    assert.equal(classified.entity, "company");
+  } finally {
+    restore();
+  }
+});
