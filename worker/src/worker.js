@@ -19,6 +19,7 @@ import {
 } from "./safety.js";
 import { promptsFor, classifyPrompt, topicsPrompt } from "./entity.js";
 import { searchArxiv } from "./papers.js";
+import { buildFeed } from "./feed.js";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
@@ -395,6 +396,24 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
     send({ type: "papers", papers: [], topics: [], reason: "the research lookup failed this run" });
     send({ type: "stage", step: "papers", state: "done" });
   }
+
+  // 7 — recent activity across the source and its matches
+  //
+  // Last stage, same best-effort contract as papers: everything above has
+  // already streamed, so a failure here costs the user nothing they waited for.
+  send({ type: "stage", step: "feed", state: "active" });
+  try {
+    const feedEntities = [
+      { name: profile.name || primary.anchor },
+      ...matches.map((m) => ({ name: m.name })).filter((e) => e.name),
+    ];
+    const feed = await buildFeed(env, feedEntities, { notify });
+    send({ type: "feed", ...feed });
+  } catch (err) {
+    console.error("feed stage failed:", String(err?.message || err));
+    send({ type: "feed", items: [], undated: [], sources: [], reason: "the activity lookup failed this run" });
+  }
+  send({ type: "stage", step: "feed", state: "done" });
 
   send({ type: "status", text: "" });
 }
