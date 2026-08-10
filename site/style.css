@@ -36,6 +36,7 @@
   --card-tint:   #f8fafc;    /* slate-50 */
 
   --positive: #059669;
+  --negative: #dc2626;    /* red-600 — downvote active state */
   --warning:  #b45309;
 
   /* amber accents for use INSIDE white cards (yellow #facc15 is unreadable there,
@@ -332,6 +333,24 @@ a:hover { color: #ffffff; }
 .fb-send:hover { background: var(--card-accent-deep); }
 .fb-cancel { background: none; border: none; cursor: pointer; color: var(--card-muted); font: inherit; font-size: 0.8rem; }
 .fb-thanks { color: var(--positive); font-size: 0.82rem; font-weight: 500; }
+
+/* per-match thumbs — always visible so the affordance is discoverable; the
+   muted resting colour keeps them quiet until hovered/voted. */
+.match .fb-vote {
+  display: inline-flex; align-items: center; gap: 0.4rem;
+}
+
+.fb-thumb {
+  background: none; border: 1px solid var(--card-line); border-radius: 0.5rem;
+  padding: 0.3rem 0.45rem; cursor: pointer; color: var(--card-muted);
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.fb-thumb svg { width: 15px; height: 15px; }
+.fb-thumb:hover { color: var(--card-ink); border-color: var(--card-muted); background: #fff; }
+.fb-thumb.up:hover, .fb-thumb.up.is-active { color: var(--positive); border-color: var(--positive); background: #fff; }
+.fb-thumb.down:hover, .fb-thumb.down.is-active { color: var(--negative); border-color: var(--negative); background: #fff; }
+.fb-vote-thanks { font-size: 0.78rem; color: var(--positive); font-weight: 500; margin-left: 0.15rem; }
 
 /* results grid */
 .results-title {

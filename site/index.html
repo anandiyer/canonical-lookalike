@@ -30,11 +30,13 @@
       href="https://db.onlinewebfonts.com/c/8f2a9d487bbbc60974cd132fc3a63862?family=Aeonik+Regular"
     />
     <!-- Shared canonical.cc stylesheet: carries the global header, footer,
-         nav-dropdown and layout utilities so this lab matches the site exactly. -->
-    <link rel="stylesheet" href="https://canonical.cc/css/style.css?v=20260515" />
+         nav-dropdown and layout utilities so this lab matches the site exactly.
+         Root-relative so localhost previews load the local copy. -->
+    <link rel="stylesheet" href="https://canonical.cc/css/style.css?v=20260525a" />
+    <link rel="stylesheet" href="https://canonical.cc/css/lab-share.css?v=20260525a" />
     <!-- Lab-specific styles load after, so they win on any overlap.
          ?v= busts Cloudflare's edge cache on each release — bump on changes. -->
-    <link rel="stylesheet" href="style.css?v=20260523d" />
+    <link rel="stylesheet" href="style.css?v=20260528b" />
   </head>
   <body>
     <!-- Shared canonical.cc header (verbatim markup + global stylesheet classes). -->
@@ -59,7 +61,7 @@
                 <a href="https://canonical.cc/labs/semiconductor-silicon-stack/" class="nav-dropdown-item" role="menuitem">Semiconductor Stack</a>
                 <a href="https://canonical.cc/labs/lookalike/" class="nav-dropdown-item" role="menuitem">Lookalike Finder</a>
                 <a href="https://canonical.cc/labs/capital-call-planner/" class="nav-dropdown-item" role="menuitem">Capital Call Planner</a>
-              </div>
+                <a href="https://canonical.cc/labs/aeo/" class="nav-dropdown-item" role="menuitem">AEO Readiness</a>              </div>
             </div>
             <a href="https://canonical.cc/#team" class="nav-link">TEAM</a>
           </nav>
@@ -85,6 +87,7 @@
         Paste a LinkedIn URL or X handle. Get back 3–4 people with the same career
         DNA — trajectory, archetype, rare skill combinations — not just the same job title.
       </p>
+      <div data-lab-share data-github-path="labs/lookalike"></div>
     </header>
 
     <section class="search">
@@ -235,6 +238,7 @@
         });
       })();
     </script>
-    <script src="app.js?v=20260523d"></script>
+    <script src="https://canonical.cc/js/lab-share.js?v=20260525a"></script>
+    <script src="app.js?v=20260528b"></script>
   </body>
 </html>
