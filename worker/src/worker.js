@@ -305,6 +305,13 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
   const qObj = await llmJSON(env, {
     model: CHEAP,
     max_tokens: 700,
+    /* Pinned. Query generation and scoring were the only stages left at the
+       provider default (~1.0), and they are precisely the two that decide WHICH
+       entities come back. That is why the same input could return an identical
+       profile and identical traits — both pinned — alongside a completely
+       different match set on every run. Low but non-zero: the queries still
+       need to explore, they just shouldn't be a different lottery each time. */
+    temperature: 0.2,
     notify,
     ...P.queries({ profile, traits }),
   });
@@ -366,6 +373,8 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
   const scored = await llmJSON(env, {
     model: STRONG,
     max_tokens: 3200,
+    // Ranking the same candidates against the same traits should not move.
+    temperature: 0,
     notify,
     ...P.score({ profile, traits, candidatesBlock: fenceUntrusted("candidates", candidates) }),
   });

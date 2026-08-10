@@ -28,7 +28,7 @@ const ARXIV_FEED = `<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http:
  */
 function installStubs({ llm, exaResults }) {
   const real = globalThis.fetch;
-  const seen = { openrouter: 0, exa: 0, arxiv: 0, prompts: [] };
+  const seen = { openrouter: 0, exa: 0, arxiv: 0, prompts: [], bodies: [] };
 
   globalThis.fetch = async (url, init) => {
     const u = String(url);
@@ -38,6 +38,7 @@ function installStubs({ llm, exaResults }) {
       const body = JSON.parse(init.body);
       const text = body.messages.map((m) => m.content).join("\n");
       seen.prompts.push(text);
+      seen.bodies.push(body);
       const hit = llm.find(([needle]) => text.includes(needle));
       const payload = hit ? hit[1] : {};
       return new Response(
@@ -293,6 +294,33 @@ test("the classified event carries what the UI needs to word the refine copy", a
     assert.ok(classified, "the UI has nothing to word the copy from");
     assert.ok(["person", "company"].includes(classified.entity), `unexpected entity: ${classified.entity}`);
     assert.equal(classified.entity, "company");
+  } finally {
+    restore();
+  }
+});
+
+test("every model call pins a temperature", async () => {
+  /* Reproducibility guard. Query generation and scoring originally ran at the
+     provider default, so the same input returned an identical profile and
+     identical traits (both pinned) with a completely different match set —
+     which reads as the tool degrading rather than as sampling. */
+  const { seen, restore } = installStubs({
+    exaResults: EXA,
+    llm: [
+      ["Reconstruct the professional profile", { name: "John Doe", arc: "x", linkedin: "", x: "" }],
+      ["distinctive trait dimensions", { traits: [{ axis: "a", value: "b", weight: 1 }] }],
+      ["neural-search queries", { queries: ["q"] }],
+      ["score lookalike candidates", { matches: [{ name: "Jane Roe", role: "r", url: "https://northwind.io/team/jane", score: 0.9, axes: [], note: "" }] }],
+      ["ACADEMIC RESEARCH TOPICS", { topics: [] }],
+    ],
+  });
+  try {
+    await collect(await post("https://www.linkedin.com/in/johndoe", env()));
+    const calls = seen.bodies || [];
+    assert.ok(calls.length >= 4, "expected several model calls");
+    for (const b of calls) {
+      assert.equal(typeof b.temperature, "number", `a model call left temperature unset: ${b.model}`);
+    }
   } finally {
     restore();
   }

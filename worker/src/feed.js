@@ -277,6 +277,9 @@ async function openrouterDiscover(env, { name, about }) {
     body: JSON.stringify({
       model: env.MODEL_CHEAP || "google/gemini-2.5-flash",
       max_tokens: 700,
+      // Pinned like every other call: an unpinned discovery pass makes the feed
+      // shuffle between runs for no reason the user can see.
+      temperature: 0,
       plugins: [{ id: "web", engine: "native", max_results: 8 }],
       messages: [
         {
