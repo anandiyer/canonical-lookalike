@@ -10,7 +10,9 @@ import worker from "../src/worker.js";
 const memoryKV = () => {
   const store = new Map();
   return {
-    async get(k) { const v = store.get(k); return v === undefined ? null : v; },
+    // Real KV parses when asked for "json"; a stub that ignores the type
+    // parameter silently hands back a string and every cache read misses.
+    async get(k, type) { const v = store.get(k); return v === undefined ? null : type === "json" ? JSON.parse(v) : v; },
     async put(k, v) { store.set(k, v); },
   };
 };
@@ -323,5 +325,103 @@ test("every model call pins a temperature", async () => {
     }
   } finally {
     restore();
+  }
+});
+
+/* ── report cache: same input, same answer ───────────────────────────────── */
+
+const cacheEnv = () => ({
+  ALLOWED_ORIGIN: "*", DAILY_LIMIT: "3", RL: memoryKV(), PAGES: memoryKV(),
+  OPENROUTER_API_KEY: "test", EXA_API_KEY: "test",
+});
+
+const LLM = [
+  ["Reconstruct the company profile", { name: "Simile", current_role: "behaviour simulation", arc: "Simulates people." }],
+  ["distinctive trait dimensions", { traits: [{ axis: "wedge", value: "simulation", weight: 1 }] }],
+  ["neural-search queries", { queries: ["behaviour simulation startups"] }],
+  ["score candidate companies", { matches: [{ name: "Aaru", role: "simulation", url: "https://acme.co/about", score: 0.9, axes: [], note: "" }] }],
+  ["ACADEMIC RESEARCH TOPICS", { topics: [] }],
+];
+
+test("a repeat search replays the stored report instead of re-running", async () => {
+  const env = cacheEnv();
+  const first = installStubs({ exaResults: EXA, llm: LLM });
+  let live;
+  try {
+    live = await collect(await post("simile.com", env));
+    assert.ok(first.seen.openrouter > 0, "the first run should call the model");
+  } finally { first.restore(); }
+
+  // Second run: different stub answers entirely. If the pipeline re-ran, the
+  // results would change — which is exactly the instability being fixed.
+  const second = installStubs({
+    exaResults: EXA,
+    llm: [["", { name: "SOMETHING ELSE", matches: [{ name: "WRONG", role: "x", url: "https://acme.co/about", score: 1, axes: [], note: "" }] }]],
+  });
+  try {
+    const replay = await collect(await post("simile.com", env));
+    assert.equal(second.seen.openrouter, 0, "a cached read must not call the model");
+    assert.equal(second.seen.exa, 0, "a cached read must not call Exa");
+    assert.ok(replay.some((e) => e.type === "cached"), "the client should be told it's a saved report");
+
+    const names = (evts) => evts.find((e) => e.type === "results")?.matches.map((m) => m.name);
+    assert.deepEqual(names(replay), names(live), "the replay returned different results");
+    assert.deepEqual(
+      replay.find((e) => e.type === "profile")?.profile,
+      live.find((e) => e.type === "profile")?.profile
+    );
+  } finally { second.restore(); }
+});
+
+test("a cached read is free and does not consume quota", async () => {
+  const env = cacheEnv();
+  const s1 = installStubs({ exaResults: EXA, llm: LLM });
+  try { await collect(await post("simile.com", env)); } finally { s1.restore(); }
+
+  const s2 = installStubs({ exaResults: EXA, llm: LLM });
+  try {
+    // DAILY_LIMIT is 3 and one live run is spent; ten cached reads must not
+    // exhaust it.
+    for (let i = 0; i < 10; i++) await collect(await post("simile.com", env));
+    const res = await post("simile.com", env);
+    assert.equal(res.status, 200);
+    await collect(res);
+  } finally { s2.restore(); }
+});
+
+test("the replay carries a fresh runId and the caller's own quota", async () => {
+  const env = cacheEnv();
+  const s1 = installStubs({ exaResults: EXA, llm: LLM });
+  let live;
+  try { live = await collect(await post("simile.com", env)); } finally { s1.restore(); }
+
+  const s2 = installStubs({ exaResults: EXA, llm: LLM });
+  try {
+    const replay = await collect(await post("simile.com", env));
+    const runId = (e) => e.find((x) => x.type === "runid")?.runId;
+    assert.ok(runId(replay), "a replay still needs a runId for voting");
+    assert.notEqual(runId(replay), runId(live), "replaying one runId would merge two users' votes");
+    assert.ok(replay.some((e) => e.type === "quota"), "quota must be recomputed, not replayed");
+  } finally { s2.restore(); }
+});
+
+test("refresh and refine both bypass the cache", async () => {
+  const env = cacheEnv();
+  const s1 = installStubs({ exaResults: EXA, llm: LLM });
+  try { await collect(await post("simile.com", env)); } finally { s1.restore(); }
+
+  for (const body of [{ input: "simile.com", refresh: true }, { input: "simile.com", hints: { employer: "Acme" } }]) {
+    const s = installStubs({ exaResults: EXA, llm: LLM });
+    try {
+      const res = await worker.fetch(
+        new Request("https://labs-api.canonical.cc/lookalike", {
+          method: "POST", headers: { "Content-Type": "application/json", Origin: "https://canonical.cc" },
+          body: JSON.stringify(body),
+        }),
+        env
+      );
+      await collect(res);
+      assert.ok(s.seen.openrouter > 0, `should have re-run for ${JSON.stringify(body)}`);
+    } finally { s.restore(); }
   }
 });

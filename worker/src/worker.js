@@ -34,6 +34,24 @@ const WEB_PLUGIN = { id: "web", max_results: 8 };
 // per IP per day is plenty.
 const REFINE_LIMIT = 3;
 
+/* Report cache — the same input returns the same answer.
+ *
+ * The pipeline is not reproducible and cannot be made so: five model-written
+ * queries fan into Exa neural search, where small wording differences produce
+ * entirely different candidate pools, and temperature 0 is not deterministic on
+ * current models anyway. Pinning temperature narrowed the spread but two
+ * consecutive runs of one URL still returned disjoint match sets — which reads
+ * as the tool degrading rather than as sampling.
+ *
+ * So the fix is to roll the dice ONCE per entity and keep the result. A repeat
+ * search replays it; refreshing is a deliberate act.
+ *
+ * Bump the version whenever the recorded event shape changes: a v1 recording
+ * replayed by v2 code half-renders, which is worse than a cache miss. */
+const REPORT_VERSION = "v1";
+const REPORT_TTL_SECONDS = 7 * 24 * 60 * 60;
+const reportKey = (hash) => `report:${REPORT_VERSION}:${hash}`;
+
 /* ── feedback-driven memory ───────────────────────────────────────────────
    Thumbs-down votes teach the retriever. Two independent signals:
 
@@ -114,6 +132,41 @@ export default {
     const hints = checkedHints.hints;
     const isRefine = !!hints;
 
+    // ── cached report ───────────────────────────────────────────────────
+    //
+    // Served BEFORE the rate limit and before any model call: a repeat search
+    // is free, instant, and — the point of the whole thing — returns the same
+    // answer it did last time. A refine (`hints`) always runs fresh, because
+    // the user is telling us the stored answer was wrong.
+    const sourceHash = hashKey(String(target.anchor || input).toLowerCase());
+    if (!body.refresh && !body.hints && env.PAGES) {
+      const hit = await env.PAGES.get(reportKey(sourceHash), "json").catch(() => null);
+      if (hit?.events?.length) {
+        const { readable, writable } = new TransformStream();
+        const writer = writable.getWriter();
+        const enc = new TextEncoder();
+        const send = (obj) => writer.write(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
+
+        (async () => {
+          const limit = parseInt(env.DAILY_LIMIT || "3", 10);
+          const ip = request.headers.get("CF-Connecting-IP") || "anon";
+          const day = new Date().toISOString().slice(0, 10);
+          const used = parseInt((await env.RL.get(`rl:${ip}:${day}`)) || "0", 10);
+          // Fresh quota and a fresh runId — see the note in runPipeline.
+          send({ type: "quota", remaining: Math.max(0, limit - used) });
+          send({ type: "runid", runId: crypto.randomUUID() });
+          send({ type: "cached", cachedAt: hit.cachedAt });
+          for (const ev of hit.events) send(ev);
+        })()
+          .catch((err) => send({ type: "error", message: String(err?.message || err) }))
+          .finally(() => writer.close());
+
+        return new Response(readable, {
+          headers: { ...cors, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
+        });
+      }
+    }
+
     // ── rate limit ──────────────────────────────────────────────────────
     // Initial searches: N/IP/day (the public quota).
     // Refine requests (a follow-up with user hints to correct a bad result):
@@ -166,7 +219,17 @@ export default {
 };
 
 // ── pipeline ───────────────────────────────────────────────────────────────
-async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip, day }) {
+async function runPipeline({ input, target, hints, env, ctx, send: rawSend, remaining, ip, day }) {
+  /* Every event except the two that MUST be fresh on a replay:
+     `quota` reflects the caller's remaining allowance right now, and `runid`
+     ties a later thumbs vote to a specific run. Replaying either would report
+     someone else's quota and merge two users' votes. */
+  const recorded = [];
+  const send = (ev) => {
+    if (ev?.type !== "quota" && ev?.type !== "runid") recorded.push(ev);
+    return rawSend(ev);
+  };
+
   send({ type: "quota", remaining });
   // Correlates a later thumbs-up/down back to the run that produced the result,
   // so a vote can be attributed to a source person rather than floating free.
@@ -470,6 +533,19 @@ async function runPipeline({ input, target, hints, env, ctx, send, remaining, ip
     } catch (err) {
       // A page write must never fail a run the user already has results for.
       console.error("page store failed:", String(err?.message || err));
+    }
+  }
+
+  if (env.PAGES) {
+    try {
+      await env.PAGES.put(
+        reportKey(sourceHash),
+        JSON.stringify({ cachedAt: new Date().toISOString(), input, events: recorded }),
+        { expirationTtl: REPORT_TTL_SECONDS }
+      );
+    } catch (err) {
+      // A cache write must never fail a run the user already has results for.
+      console.error("report cache write failed:", String(err?.message || err));
     }
   }
 
