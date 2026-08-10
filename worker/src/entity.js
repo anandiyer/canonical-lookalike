@@ -60,23 +60,58 @@ export function classifyPrompt({ anchor, evidenceBlock }) {
  */
 export function topicsPrompt({ entity, profile, traits }) {
   const who = entity === "company" ? "company" : "person";
+
+  /* Feed it the fields that actually carry a DOMAIN.
+     `arc` alone is career-shaped for people — "founder with two exits, now an
+     investor" names no field of study, so the model correctly concluded there
+     was no research subject and returned [] on essentially every person. The
+     ingest schema already captures career_history[].domain and
+     background_signals; they were simply never passed in. */
+  const subjects = (profile.subject_areas || []).filter(Boolean).slice(0, 6);
+  const domains = (profile.career_history || [])
+    .map((c) => [c.domain, c.company].filter(Boolean).join(" — "))
+    .filter(Boolean).slice(0, 6);
+  const signals = (profile.background_signals || []).filter(Boolean).slice(0, 6);
+
   return {
     system:
-      "You extract ACADEMIC RESEARCH TOPICS that are directly relevant to what a subject works on, " +
+      "You extract ACADEMIC RESEARCH TOPICS relevant to the FIELD a subject works in, " +
       "phrased the way they would appear in the title or abstract of an arXiv paper. " +
       "Use the vocabulary of the research literature, not marketing language: " +
       "'retrieval augmented generation', not 'AI-powered search'. " +
-      "CRITICAL: many subjects have no meaningful academic literature — a restaurant chain, a law " +
-      "firm, a payments processor. For those, return an EMPTY array. Returning loosely related " +
-      "topics for a non-technical subject is a serious error: it implies a research connection " +
-      "that does not exist. Only return topics when the subject's actual work is the subject of " +
-      "published research. " + JSON_ONLY + UNTRUSTED_PREAMBLE,
+      "The subject does not need to publish research themselves — an investor in robotics, " +
+      "or an engineer building retrieval systems, both work in fields with an active " +
+      "literature, and that literature is what we want. " +
+      "CRITICAL: many subjects work in fields with no meaningful academic literature — a " +
+      "restaurant chain, an employment lawyer, a regional insurance broker. For those, return " +
+      "an EMPTY array. Returning loosely related topics for a non-technical subject is a " +
+      "serious error: it implies a research connection that does not exist. The test is " +
+      "whether academics actively publish on this subject's field, not whether the words " +
+      "sound technical. " +
+      "NAME THE TECHNOLOGY, NOT THE PROFESSION. For someone whose job is to fund, advise or " +
+      "manage work in a field, return the FIELD's research topics, never their occupation. An " +
+      "investor in robotics gets 'legged locomotion' and 'manipulation policies', never 'venture " +
+      "capital' — papers on venture capital as an academic discipline are useless to them. The " +
+      "same applies to consultants, recruiters and executives: return what the work is ABOUT. " +
+      "Reject vague umbrella phrases too ('emerging technologies', 'frontier infrastructure', " +
+      "'digital transformation') — they match nothing in the literature. Be specific enough that " +
+      "a researcher would recognise their own subfield. " +
+      "FORMAT: each topic must be 2–5 words naming a RESEARCH AREA as a paper would — " +
+      "'legged locomotion', 'analog in-memory computing', 'dense retrieval'. Not a sentence " +
+      "about the subject: 'venture capital investment in early-stage robotics startups' " +
+      "describes their job, matches nothing in the literature, and is useless here. Name the " +
+      "field they operate in, the way researchers in that field would name it. " +
+      JSON_ONLY + UNTRUSTED_PREAMBLE,
     prompt:
       `SUBJECT (${who}): ${profile.name || "unknown"}\n` +
       `WHAT THEY DO: ${profile.arc || profile.company_description || profile.current_role || ""}\n` +
+      (profile.current_company ? `ORGANISATION: ${profile.current_company}\n` : "") +
+      (subjects.length ? `TECHNICAL FIELDS:\n${subjects.map((x) => `  - ${x}`).join("\n")}\n` : "") +
+      (domains.length ? `FIELDS WORKED IN:\n${domains.map((d) => `  - ${d}`).join("\n")}\n` : "") +
+      (signals.length ? `BACKGROUND SIGNALS:\n${signals.map((x) => `  - ${x}`).join("\n")}\n` : "") +
       `TRAITS:\n${JSON.stringify(traits || [])}\n\n` +
       `Return up to 3 topics: {"topics":["...","..."]}\n` +
-      `Return {"topics":[]} if this subject's work is not something academics publish about.`,
+      `Return {"topics":[]} if academics do not publish on this subject's field.`,
   };
 }
 
@@ -110,6 +145,7 @@ const PERSON = {
       `"education":[{"school":"","degree":"","field":"","source":""}],` +
       `"career_history":[{"company":"","role":"","domain":"","source":""}],` +
       `"background_signals":[""],` +
+      `"subject_areas":["the technical, scientific or engineering FIELDS this person works in, invests in or builds in — e.g. robotics, semiconductors, information retrieval. Empty array if their work is not technical."],` +
       `"linkedin":"full LinkedIn URL from the ANCHOR(S) if one was a LinkedIn URL, else from the evidence, else empty",` +
       `"x":"full X URL from the ANCHOR(S) if one was an X URL or handle, else from the evidence, else empty",` +
       `"arc":"2-3 sentence career arc"}`,
@@ -186,6 +222,7 @@ const COMPANY = {
       `"business_model":"how they make money, if stated","customers":"who buys, if stated",` +
       `"stage":"funding stage or size, only if stated",` +
       `"technical_approach":"what they actually build, technically, if stated",` +
+      `"subject_areas":["the technical or scientific FIELDS this company works in — e.g. vector search, robotics, protein folding. Empty array if not technical."],` +
       `"career_history":[{"company":"notable product or milestone","role":"","domain":"","source":""}],` +
       `"background_signals":[""],` +
       `"linkedin":"LinkedIn company URL if in the evidence else empty",` +
