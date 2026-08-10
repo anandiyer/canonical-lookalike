@@ -1,0 +1,11 @@
+{
+  "name": "canonical-lookalike-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test test/*.test.js",
+    "deploy": "wrangler deploy",
+    "logs": "wrangler tail"
+  }
+}
