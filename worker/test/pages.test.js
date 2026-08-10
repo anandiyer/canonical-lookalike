@@ -383,3 +383,32 @@ test("a lab page with no recoverable nav script still gets a working menu", () =
   const sh = extractShell(`<html><head></head><body><header id="header">h</header></body></html>`);
   assert.match(sh.navScript, /navToggle/, "the hamburger would be inert");
 });
+
+test("sections are uniformly wrapped, so spacing comes from one rule", () => {
+  /* The gap above "Related research" used to be a grid gap while the gap above
+     the first heading was a card's bottom margin — same markup, different
+     spacing depending on what preceded it. Every section is now an
+     .entity-block, so one CSS rule governs all of them. */
+  const html = renderEntityPage(PAGE);
+  const blocks = html.match(/<section class="entity-block">/g) || [];
+  assert.equal(blocks.length, 3, "matches, papers and feed should each be a block");
+  // Every section heading lives inside one.
+  const headings = html.match(/<h2 class="results-title">/g) || [];
+  assert.equal(headings.length, blocks.length);
+});
+
+test("the page-metadata footer is not a card", () => {
+  // It's the least important thing on the page and shouldn't compete with the
+  // report — but its links still have to be reachable.
+  const html = renderEntityPage(PAGE);
+  assert.ok(!/class="card entity-footer"/.test(html), "the footer is still a card");
+  assert.match(html, /<footer class="entity-meta">/);
+  assert.match(html, /Run this search again/);
+  assert.match(html, /remove\/people\/jane-roe/);
+  assert.match(html, /Last updated 2026-08-10/);
+});
+
+test("entity-only styling is scoped so it cannot reach the lab", () => {
+  const html = renderEntityPage(PAGE);
+  assert.match(html, /<body class="entity-page">/);
+});
