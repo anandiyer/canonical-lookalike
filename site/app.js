@@ -351,6 +351,12 @@ function handleEvent(ev) {
       applyEntityCopy(ev.entity);
       renderEntityNote(ev);
       break;
+    case "page":
+      // This search now has a permanent, shareable, indexable home.
+      $("permalink").innerHTML =
+        `Permanent link: <a href="${esc(ev.url)}">${esc(ev.url.replace(/^https?:\/\//, ""))}</a>`;
+      $("permalink").classList.remove("is-hidden");
+      break;
     case "papers":
       renderPapers(ev);
       break;
@@ -637,6 +643,7 @@ async function run(input, hints) {
   $("results-wrap").classList.add("is-hidden");
   $("papers-wrap").classList.add("is-hidden");
   $("feed-wrap").classList.add("is-hidden");
+  $("permalink").classList.add("is-hidden");
   $("entity-note").classList.add("is-hidden");
   if (!hints) applyEntityCopy("person");
   $("stage").classList.remove("is-hidden");

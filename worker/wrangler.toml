@@ -11,6 +11,16 @@ workers_dev = true
 pattern = "labs-api.canonical.cc"
 custom_domain = true
 
+# The lab's own path on the public site, so entity pages can be server-rendered
+# for crawlers. This Worker now sits IN FRONT of GitHub Pages for these URLs.
+#
+# Everything the Worker doesn't positively recognise — the lab page itself, its
+# assets, any unknown path — and any error at all, falls through to the origin
+# via `fetch(request)`. Rolling back is deleting this block and redeploying.
+#[[routes]]
+#pattern = "www.canonical.cc/labs/lookalike/*"
+#zone_name = "canonical.cc"
+
 # Restrict to the production origin once deployed (comma-separate for multiple).
 # Use "*" only while testing.
 [vars]
@@ -25,6 +35,14 @@ MODEL_STRONG = "anthropic/claude-sonnet-4.5"
 # KV namespace for per-IP daily rate limiting.
 # (Forking this repo? Create your own with `wrangler kv namespace create RL`
 #  and replace the id below. `wrangler dev` simulates KV locally regardless.)
+# Entity pages (the SEO corpus). Deliberately NOT the RL namespace: RL holds
+# short-TTL counters, these are long-lived documents, and the sitemap needs to
+# enumerate them without walking rate-limit keys.
+#   wrangler kv namespace create PAGES
+[[kv_namespaces]]
+binding = "PAGES"
+id = "27b24542f15f4a52b4403f506915a1a3"
+
 [[kv_namespaces]]
 binding = "RL"
 id = "7625f67e400449e4ae7340cdf1f6927e"

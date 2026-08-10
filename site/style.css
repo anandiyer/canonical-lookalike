@@ -675,6 +675,14 @@ a:hover { color: #ffffff; }
 }
 .paper .links { margin-top: auto; }
 
+/* Permanent URL for a completed search — the entity's own page. */
+.permalink {
+  margin: 0 0 1rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.permalink a { color: var(--accent-soft); overflow-wrap: anywhere; }
+
 /* ── activity feed ───────────────────────────────────────────────────── */
 
 #feed-wrap { margin-top: 2.5rem; }
