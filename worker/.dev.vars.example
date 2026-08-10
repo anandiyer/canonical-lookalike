@@ -6,6 +6,14 @@
 OPENROUTER_API_KEY="sk-or-REPLACE-ME"
 EXA_API_KEY="REPLACE-ME"
 
+# Optional. Powers the Gemini discovery channel in the activity feed.
+# MUST be a key on a project with BILLING ENABLED: Google Search grounding is
+# not offered on the free tier, and a free key does not fail cleanly — it
+# answers ungrounded calls normally and returns 429 only for the grounded one,
+# so it looks like rate limiting rather than a missing entitlement.
+# Without this the feed still works, using Exa + OpenRouter only.
+# GEMINI_API_KEY="REPLACE-ME"
+
 # Dev-only conveniences (override wrangler.toml [vars] locally):
 ALLOWED_ORIGIN="*"
 DAILY_LIMIT="1000"
