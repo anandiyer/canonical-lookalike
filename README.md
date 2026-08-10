@@ -1,7 +1,16 @@
 # Canonical Labs — Lookalike Finder
 
-Paste a LinkedIn URL or X handle → get 3–4 people with similar **career DNA**
-(trajectory, archetype, rare skill combos), not just the same job title.
+Paste a **person or a company** — a LinkedIn URL, an X handle, or a company
+website. The Worker works out which it is, then returns 3–4 with the same DNA:
+
+- **People** → similar career DNA (trajectory, archetype, rare skill combos),
+  not just the same job title.
+- **Companies** → similar shape (the wedge, the buyer, the technical bet), not
+  just the same industry label.
+
+Both also get a block of **arXiv papers** on the topics they work on — or an
+explicit "nothing relevant" when the subject isn't something academics publish
+about, which is most of them.
 
 Lives at **`canonical.cc/labs/lookalike`**. Same aesthetic as the other labs
 (navy gradient, Aeonik, white cards, electric-blue / pale-blue glow accents).
@@ -11,12 +20,15 @@ Lives at **`canonical.cc/labs/lookalike`**. Same aesthetic as the other labs
 ```
  Browser (static, GitHub Pages)              Cloudflare Worker (holds keys)
  ┌────────────────────────────┐   POST       ┌────────────────────────────────┐
- │ paste URL → Find Lookalikes │ ──/lookalike→│ rate-limit 3 / IP / day (KV)   │
- │ live stepper + match cards  │ ←─ SSE ──────│ 1 ingest    CHEAP model + web  │
- └────────────────────────────┘              │ 2 traits    STRONG model       │
+ │ paste URL → Find Lookalikes │ ──/lookalike→│ 0 VALIDATE  refuse or rebuild  │
+ │ live stepper + match cards  │ ←─ SSE ──────│   rate-limit 3 / IP / day (KV) │
+ └────────────────────────────┘              │   classify  person or company  │
+                                              │ 1 ingest    CHEAP model + web  │
+                                              │ 2 traits    STRONG model       │
                                               │ 3 queries   CHEAP model        │
                                               │ 4 retrieve  Exa neural search  │
                                               │ 5 score     STRONG model       │
+                                              │ 6 papers    arXiv (free, no key)│
                                               └────────────────────────────────┘
 ```
 
@@ -36,8 +48,32 @@ tiers to trip over):
 
 ```
 site/        → static page, deploy to /labs/lookalike/ (index.html, style.css, app.js)
-worker/      → Cloudflare Worker (src/worker.js, wrangler.toml)
+worker/      → Cloudflare Worker
+  src/worker.js  router, CORS, quota, SSE, pipeline, feedback memory
+  src/safety.js  input validation, injection screen, prompt fencing, URL checks
+  src/entity.js  the person/company prompt tables (pure builders)
+  src/papers.js  arXiv Atom query + parse
+  test/          node --test, no network
 ```
+
+## Input safety
+
+Four boundaries, because this takes a URL from an anonymous stranger, fetches
+pages from it, feeds the text to a model, and renders links the model returns:
+
+| Layer | What it does |
+|---|---|
+| `screenInput` | Deterministic prompt-injection screen. Runs before any model call, so a hit costs $0. Not a model-based classifier — that would be injectable itself, would spend money on hostile requests, and couldn't be unit-tested. |
+| `validateInput` | Accepts a LinkedIn profile/company URL, an X profile, an @handle, or a company website. Everything else is refused. The URL we fetch is always **rebuilt** from parsed components, never the caller's string. |
+| `fenceUntrusted` | Retrieved snippets and user hints go into prompts inside a delimited block they cannot close, under a preamble stating they are data, not instructions. |
+| `validateOutputUrl` | A model-returned URL becomes a link only if it is http(s) and its host was actually retrieved or is allowlisted. |
+
+Layers 1–2 refuse; 3–4 contain. The tool's job is to read pages other people
+wrote, so it can't refuse hostile *content* without refusing to work — but it
+can refuse to treat that content as instructions.
+
+`npm test` in `worker/` runs all of it, including four end-to-end pipeline runs
+with OpenRouter, Exa and arXiv stubbed.
 
 ---
 

@@ -78,3 +78,71 @@ extra `/search` query for X handles). Latency: ~1–2s added to ingest (parallel
   trade-off.
 - Refine analytics: count refines vs initial searches per day → KPI for the
   resolver. If <10% of X-handle searches refine, the hardening is sufficient.
+
+---
+
+## Companies, arXiv, and input hardening (2026-08-10)
+
+### 0. Baseline restoration — this had to come first
+
+The deployed Worker (2026-05-28T17:42:20Z) contained a whole feedback-learning
+layer that was **never committed**: `runid`, `applyVote`, `storeRun`/`loadRun`,
+`loadAgg`, `loadDenylist`, `loadMem`, `loadSourceExclusions`, `hashKey`,
+`normalizeUrl`, `domainOf`. It went out at the same minute as
+`anandiyer.github.io@1246d35` (thumbs up/down). Deploying from this repo would
+have silently deleted all of it.
+
+- [x] Recovered the deployed script from the Cloudflare API
+      (`GET /accounts/:id/workers/scripts/lookalike`, wrangler's OAuth token
+      from `~/Library/Preferences/.wrangler/config/default.toml`)
+- [x] It's esbuild output with comments stripped, so the delta was
+      reconstructed into the commented source rather than committed as a build
+      artifact. **Verified equivalent, not similar:** bundling the source with
+      esbuild and normalizing both for declaration order and formatting diffs
+      clean against the deployed script.
+- [x] Back-ported `site/`, which was four commits behind the live page
+
+**Lesson worth keeping:** the two repos drift in *both* directions. site/ went
+stale here while worker/ went stale on Cloudflare. Sync both ways before
+touching either.
+
+### 1. Input safety (`src/safety.js`, 24 tests)
+
+- [x] `screenInput` — deterministic injection screen, runs before any model
+      call. Deliberately not a model classifier: injectable, costs money on
+      hostile requests, untestable.
+- [x] `validateInput` — rebuilds the fetch URL from parsed components.
+      **Fixed:** `https://evil.example/?u=linkedin.com/in/x` was classified as
+      LinkedIn and handed to Exa, pulling an attacker-chosen host into the
+      evidence that grounds the model.
+- [x] `fenceUntrusted` + preamble — replaced "treat as ground truth; do not
+      contradict it", which amplified anything written on a crawled page
+- [x] `validateOutputUrl` — **fixed:** nothing checked the scheme, so a
+      `javascript:` URL from a poisoned snippet rendered as a live link
+- [x] Client-side mirror + first field-error UI in the lab
+
+### 2. Companies + arXiv
+
+- [x] `src/entity.js` — person/company prompt tables behind one shape, so the
+      pipeline is parameterised rather than forked
+- [x] Classification only when genuinely ambiguous; a LinkedIn /in/ or
+      /company/ URL already states the answer, and a test asserts we don't
+      spend a call re-deriving it
+- [x] `src/papers.js` — arXiv Atom API, no key, regex parse (no DOMParser in
+      Workers). Honest empty state: verified live that "retrieval augmented
+      generation" returns 3 and "payment card interchange fees" returns 0.
+- [x] Anchor verification gated to person — it would have shown a permanent
+      "wrong person" banner on every company lookup
+
+### Still open
+
+- [ ] **Not deployed.** Needs `wrangler deploy` + a real run with live keys.
+      EXA_API_KEY is a Cloudflare secret and isn't available locally, so the
+      end-to-end verification is stubbed, not live.
+- [ ] Model IDs in `wrangler.toml` are two generations stale
+      (`gemini-2.5-flash`, `claude-sonnet-4.5`). Left alone deliberately —
+      bumping them changes existing person-flow behaviour and deserves its own
+      before/after comparison.
+- [ ] `gatherEvidence` treats a company website like any other anchor (one Exa
+      search + contents). A company would likely do better with an about/
+      careers/pricing crawl, closer to what canonical-aeo does.
