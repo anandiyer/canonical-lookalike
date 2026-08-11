@@ -341,7 +341,9 @@ ${sh.header}
       </div>
       <div class="links">${linkList(p)}</div>
     </div>
-    <p class="label">${kind === "company" ? "What they do" : "Career arc"}</p>
+    <!-- Must match COPY[kind].arcLabel in site/app.js: this page and the lab
+         render the same report, and pushState moves users between them. -->
+    <p class="label">${kind === "company" ? "Background" : "Career arc"}</p>
     <p class="arc">${esc(p.arc)}</p>
     ${traits ? `<p class="label">Defining traits</p><div class="chips">${traits}</div>` : ""}
   </div>` : ""}
