@@ -35,6 +35,22 @@ const WEB_PLUGIN = { id: "web", max_results: 8 };
 // per IP per day is plenty.
 const REFINE_LIMIT = 3;
 
+/* How many lookalikes come back.
+ *
+ * MAX is a hard cap applied after scoring. MIN is a target, not a guarantee:
+ * the prompts ask for at least this many, but a match is dropped if it has no
+ * link that survives validateOutputUrl, and the pipeline will show four honest
+ * matches before it pads to five with something it cannot source. The lever
+ * that actually protects the floor is CANDIDATE_CAP below — the scorer can
+ * only return five distinct entities if it was shown enough to find them. */
+const MIN_MATCHES = 5;
+const MAX_MATCHES = 10;
+
+/* Candidates fed to the scorer. Raised with the match count: returning 10 of
+   18 makes the scorer pick over half of everything it saw, which is how weak
+   matches get promoted to fill a quota. 30 keeps 10 a genuine top third. */
+const CANDIDATE_CAP = 30;
+
 /* Report cache — the same input returns the same answer.
  *
  * The pipeline is not reproducible and cannot be made so: five model-written
@@ -414,7 +430,7 @@ async function runPipeline({ input, target, hints, env, ctx, send: rawSend, rema
     }
   }
   // Cap how much we feed the scorer — keeps input well under tight TPM limits.
-  candidates.length = Math.min(candidates.length, 18);
+  candidates.length = Math.min(candidates.length, CANDIDATE_CAP);
   send({ type: "status", text: `Found ${candidates.length} candidates — scoring against the trait vector…` });
   send({ type: "stage", step: "retrieve", state: "done" });
 
@@ -436,13 +452,20 @@ async function runPipeline({ input, target, hints, env, ctx, send: rawSend, rema
   send({ type: "stage", step: "score", state: "active" });
   const scored = await llmJSON(env, {
     model: STRONG,
-    max_tokens: 3200,
+    // Sized for MAX_MATCHES, each carrying an arc, a per-axis breakdown and a
+    // note. At the old 3200 a full ten-match answer truncates mid-JSON and the
+    // whole stage fails, which reads as the pipeline breaking on its best runs.
+    max_tokens: 8000,
     // Ranking the same candidates against the same traits should not move.
     temperature: 0,
     notify,
-    ...P.score({ profile, traits, candidatesBlock: fenceUntrusted("candidates", candidates) }),
+    ...P.score({
+      profile, traits,
+      candidatesBlock: fenceUntrusted("candidates", candidates),
+      min: MIN_MATCHES, max: MAX_MATCHES,
+    }),
   });
-  let matches = (scored.matches || []).slice(0, 4);
+  let matches = (scored.matches || []).slice(0, MAX_MATCHES);
   matches.sort((a, b) => (b.score || 0) - (a.score || 0));
 
   // "Never invent a link" has always been in the prompt above. This is what

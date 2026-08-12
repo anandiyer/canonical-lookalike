@@ -507,3 +507,61 @@ test("a person's stored page keys on their LinkedIn slug, not their name", async
     assert.deepEqual(page.identity, { key: "pe:li:johndoe", basis: "linkedin", stable: true });
   } finally { restore(); }
 });
+
+/* ── how many matches come back ───────────────────────────────────────────── */
+
+const manyMatches = (n) =>
+  Array.from({ length: n }, (_, i) => ({
+    name: `Person ${i + 1}`, role: "VP Eng", company: "Northwind",
+    url: `https://northwind.io/team/p${i + 1}`, linkedin: "", x: "",
+    score: 1 - i * 0.05, axes: [{ axis: "career_arc", score: 0.9 }], note: "similar",
+  }));
+
+const personLLM = (matches) => [
+  ["Reconstruct the professional profile", {
+    name: "John Doe", current_role: "CTO", current_company: "Northwind",
+    linkedin: "https://www.linkedin.com/in/johndoe", x: "", arc: "Built data infra.",
+    career_history: [{ company: "Northwind", role: "CTO" }],
+  }],
+  ["distinctive trait dimensions", { traits: [{ axis: "career_arc", value: "infra", weight: 0.9 }] }],
+  ["neural-search queries", { queries: ["infra CTOs"] }],
+  ["score lookalike candidates", { matches }],
+  ["ACADEMIC RESEARCH TOPICS", { topics: [] }],
+];
+
+test("the scorer is asked for between 5 and 10, and told not to pad", async () => {
+  const { seen, restore } = installStubs({ exaResults: EXA, llm: personLLM(manyMatches(6)) });
+  try {
+    await collect(await post("https://www.linkedin.com/in/johndoe", env()));
+    const scorePrompt = seen.prompts.find((p) => p.includes("Identify the best"));
+    assert.ok(scorePrompt, "no scoring prompt was issued");
+    assert.match(scorePrompt, /Identify the best 5–10 DISTINCT/);
+    // The floor must not become a quota the model fills with weak matches.
+    assert.match(scorePrompt, /do not pad the list/);
+  } finally { restore(); }
+});
+
+test("more matches than the cap are truncated, keeping the highest scores", async () => {
+  const { restore } = installStubs({ exaResults: EXA, llm: personLLM(manyMatches(14)) });
+  try {
+    const events = await collect(await post("https://www.linkedin.com/in/johndoe", env()));
+    const results = events.find((e) => e.type === "results");
+    assert.equal(results.matches.length, 10);
+    // Sorted by score descending, so truncation drops the weakest.
+    assert.equal(results.matches[0].name, "Person 1");
+    assert.ok(!results.matches.some((m) => m.name === "Person 11"));
+  } finally { restore(); }
+});
+
+test("a run with fewer than the floor shows what it has rather than padding", async () => {
+  // The floor is a target for the scorer, not a guarantee the pipeline can
+  // make: matches without a sourceable link are dropped after scoring, and
+  // three honest matches beat five with two invented links.
+  const { restore } = installStubs({ exaResults: EXA, llm: personLLM(manyMatches(3)) });
+  try {
+    const events = await collect(await post("https://www.linkedin.com/in/johndoe", env()));
+    const results = events.find((e) => e.type === "results");
+    assert.equal(results.matches.length, 3);
+    assert.ok(!events.some((e) => e.type === "error"));
+  } finally { restore(); }
+});

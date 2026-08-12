@@ -176,7 +176,7 @@ const PERSON = {
       `Return: {"queries":["...","..."]}`,
   }),
 
-  score: ({ profile, traits, candidatesBlock }) => ({
+  score: ({ profile, traits, candidatesBlock, min, max }) => ({
     system:
       "You score lookalike candidates against a source person's trait vector, using only the " +
       "snippets provided. For each axis score 0.0–1.0, then compute a weighted total. Be honest " +
@@ -186,7 +186,9 @@ const PERSON = {
     prompt:
       `SOURCE PERSON: ${profile.name}\nSOURCE TRAITS (with weights):\n${JSON.stringify(traits)}\n\n` +
       `CANDIDATE SEARCH RESULTS (raw web snippets — extract the real people from these):\n${candidatesBlock}\n\n` +
-      `Identify the best 3–4 DISTINCT people who share this career DNA. Score every axis and ` +
+      `Identify the best ${min}–${max} DISTINCT people who share this career DNA. Return as many as `+
+      `genuinely qualify — do not pad the list with weak matches to reach ${max}, and do not stop `+
+      `at ${min} if more genuinely fit. Score every axis and ` +
       `compute a weighted overall score. Sort by score descending.\n` +
       `Return: {"matches":[{"name":"","role":"","company":"",` +
       `"linkedin":"LinkedIn URL if in snippets else empty",` +
@@ -256,7 +258,7 @@ const COMPANY = {
       `Return: {"queries":["...","..."]}`,
   }),
 
-  score: ({ profile, traits, candidatesBlock }) => ({
+  score: ({ profile, traits, candidatesBlock, min, max }) => ({
     system:
       "You score candidate companies against a source company's trait vector, using only the " +
       "snippets provided. For each axis score 0.0–1.0, then compute a weighted total. Be honest " +
@@ -268,7 +270,9 @@ const COMPANY = {
     prompt:
       `SOURCE COMPANY: ${profile.name}\nSOURCE TRAITS (with weights):\n${JSON.stringify(traits)}\n\n` +
       `CANDIDATE SEARCH RESULTS (raw web snippets — extract the real companies from these):\n${candidatesBlock}\n\n` +
-      `Identify the best 3–4 DISTINCT companies that share this shape. Score every axis and ` +
+      `Identify the best ${min}–${max} DISTINCT companies that share this shape. Return as many as `+
+      `genuinely qualify — do not pad the list with weak matches to reach ${max}, and do not stop `+
+      `at ${min} if more genuinely fit. Score every axis and ` +
       `compute a weighted overall score. Sort by score descending.\n` +
       `Return: {"matches":[{"name":"","role":"one-line category","company":"",` +
       `"linkedin":"LinkedIn company URL if in snippets else empty",` +

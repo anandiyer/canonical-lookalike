@@ -384,6 +384,10 @@ export async function buildFeed(env, entities, { now = new Date().toISOString(),
   const since = windowStart(now);
   const source = entities[0];
   const sourceTokens = entityTokens(source.name);
+  /* Top matches only, not all of them. Each one costs its own Exa round trip
+     in the slowest stage of the pipeline, so covering all ten would more than
+     double the wait for activity that is already best-effort. The frontend
+     says "top matches" rather than "its matches" because of this line. */
   const matches = entities.slice(1, 5);
   const settled = (p) => p.then((v) => v).catch(() => []);
 
