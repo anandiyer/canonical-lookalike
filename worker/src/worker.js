@@ -21,6 +21,7 @@ import { promptsFor, classifyPrompt, topicsPrompt } from "./entity.js";
 import { searchArxiv } from "./papers.js";
 import { buildFeed } from "./feed.js";
 import { handleSiteRequest, slugify, resolveSlug, indexDecision } from "./pages.js";
+import { canonicalKey, hashKey } from "./identity.js";
 
 const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
@@ -514,10 +515,25 @@ async function runPipeline({ input, target, hints, env, ctx, send: rawSend, rema
   // Persist the entity page. Only successful, resolved runs earn a public URL —
   // indexDecision() is the same gate that decides whether it may be indexed, so
   // a page and its robots directive can never disagree.
+  /* Canonical identity for this entity, stored but not yet read.
+     `sourceHash` keys "this input"; this keys "this thing in the world", which
+     is what a similarity graph has to be built on — two people can reach Uber
+     by different URLs and must land on one node. Derived here, where every URL
+     we trust has already been through validateOutputUrl, and recorded on the
+     page so the graph can be built from the corpus that already exists rather
+     than from a backfill that re-guesses identity from prose. */
+  const identity = canonicalKey({
+    kind: entity,
+    urls: [...anchors.map((a) => a.url), profileEvent.linkedin, profileEvent.x],
+    name: profileEvent.name,
+    employer: profileEvent.current_company,
+  });
+
   const page = {
     kind: entity,
     input,
     sourceHash,
+    identity,
     profile: { ...profileEvent, traits },
     matches,
     papers: lastPapers,
@@ -722,14 +738,10 @@ function normalizeUrl(url) {
   }
 }
 
-/** djb2 — short, stable, and non-cryptographic on purpose: these are cache
-    keys, not secrets, and Workers has no sync hash primitive. */
-function hashKey(s) {
-  let h = 5381;
-  const str = String(s || "");
-  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
-  return (h >>> 0).toString(36);
-}
+/* hashKey (djb2) now lives in identity.js, which needs the same function for
+   its name-derived keys. Same implementation, same output — moved rather than
+   copied, because two djb2s that drift would silently re-key every cached
+   report and orphan every stored vote. */
 
 async function loadMem(env, key) {
   try {

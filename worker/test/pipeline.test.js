@@ -425,3 +425,85 @@ test("refresh and refine both bypass the cache", async () => {
     } finally { s.restore(); }
   }
 });
+
+/* ── canonical identity ───────────────────────────────────────────────────
+   The key is written but not yet read, so nothing downstream would fail if it
+   were wrong. These run the whole pipeline and inspect what actually landed in
+   KV, which is the only place a wiring mistake would show up today. */
+
+const pagesKV = () => {
+  const store = new Map();
+  return {
+    async get(k, type) { const v = store.get(k); return v === undefined ? null : type === "json" ? JSON.parse(v) : v; },
+    async put(k, v) { store.set(k, v); },
+    async list({ prefix = "" } = {}) {
+      return { keys: [...store.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true };
+    },
+    _store: store,
+  };
+};
+
+const storedPage = (kv) => {
+  for (const [k, v] of kv._store) if (k.startsWith("page:")) return JSON.parse(v);
+  return null;
+};
+
+test("a company's stored page keys on its own domain, not its display name", async () => {
+  const PAGES = pagesKV();
+  const { restore } = installStubs({
+    exaResults: EXA,
+    llm: [
+      ["Reconstruct the company profile", {
+        name: "Northwind Technologies, Inc.", current_role: "usage-based billing",
+        business_model: "SaaS", arc: "Billing infrastructure for B2B SaaS.", linkedin: "", x: "",
+      }],
+      ["distinctive trait dimensions", { traits: [{ axis: "wedge", value: "billing", weight: 0.9 }] }],
+      ["neural-search queries", { queries: ["billing infra startups"] }],
+      ["score candidate companies", { matches: [{
+        name: "Acme Corp", role: "billing infra", company: "Acme",
+        url: "https://acme.co/about", linkedin: "", x: "",
+        score: 0.8, axes: [{ axis: "wedge", score: 0.8 }], note: "adjacent wedge",
+      }] }],
+      ["ACADEMIC RESEARCH TOPICS", { topics: [] }],
+    ],
+  });
+
+  try {
+    await collect(await post("https://www.northwind.io/pricing", { ...env(), PAGES }));
+    const page = storedPage(PAGES);
+    assert.ok(page, "no page was stored");
+    // Domain-derived, so the sub-path and the "Technologies, Inc." in the
+    // display name are both irrelevant to the key.
+    assert.deepEqual(page.identity, { key: "co:d:northwind.io", basis: "domain", stable: true });
+    assert.notEqual(page.identity.key, page.slug);
+  } finally { restore(); }
+});
+
+test("a person's stored page keys on their LinkedIn slug, not their name", async () => {
+  const PAGES = pagesKV();
+  const { restore } = installStubs({
+    exaResults: EXA,
+    llm: [
+      ["Reconstruct the professional profile", {
+        name: "John Doe", current_role: "CTO", current_company: "Northwind",
+        linkedin: "https://www.linkedin.com/in/johndoe", x: "", arc: "Built data infra.",
+        career_history: [{ company: "Northwind", role: "CTO" }],
+      }],
+      ["distinctive trait dimensions", { traits: [{ axis: "career_arc", value: "infra", weight: 0.9 }] }],
+      ["neural-search queries", { queries: ["infra CTOs"] }],
+      ["score lookalike candidates", { matches: [{
+        name: "Jane Roe", role: "VP Eng", company: "Northwind",
+        url: "https://northwind.io/team/jane", linkedin: "", x: "",
+        score: 0.8, axes: [{ axis: "career_arc", score: 0.8 }], note: "same arc",
+      }] }],
+      ["ACADEMIC RESEARCH TOPICS", { topics: [] }],
+    ],
+  });
+
+  try {
+    await collect(await post("https://www.linkedin.com/in/johndoe", { ...env(), PAGES }));
+    const page = storedPage(PAGES);
+    assert.ok(page, "no page was stored");
+    assert.deepEqual(page.identity, { key: "pe:li:johndoe", basis: "linkedin", stable: true });
+  } finally { restore(); }
+});
